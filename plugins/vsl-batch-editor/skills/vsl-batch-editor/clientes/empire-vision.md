@@ -113,6 +113,7 @@ Análise e quadros: `_FLUXO/feedback/2026-11-18_daniel_loom/`. Ele citou o Fefo 
   sai da empresa. O Fefo (Felipe) passou do pod do Daniel para o do **Abhishek** (#team-abhishek). Em 24/11 os cards dele
   ainda estavam em "Not started Shahzad", com Assigned to = fefo: pegar pela atribuição, não pela coluna. Com a troca de
   pod, a regra "AD do Daniel sempre com música" vale só para card do Daniel.
+- **QC quer doc realista (Jalilah, 4453 V1, 26/11/2026):** o vídeo tem um look só, realista, do começo ao fim. Terror, sangue, agulha gigante, bonequinhos, objeto que vira pó, borda vermelha e metáfora fantástica de sintoma voltam como nota, mesmo quando o brief pede ("FearAnimation", "short horror film"). Sintoma = efeito de visão literal (borrão, ofuscamento, mancha). Brief que pede terror, fantasia ou animação: pergunte ao Fefo no plano, antes de gerar, com este risco escrito.
 - **Content Bank (SOP da EV):** além de procurar antes de gerar (`modulos/05a_banco.md`), guardar no banco os clipes
   reutilizáveis ao fim da batch.
 - **Propostas do SOP ainda não aprovadas (24/11/2026; seguir o processo atual até a EV aprovar):** um link do Frame.io

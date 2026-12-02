@@ -40,10 +40,21 @@ def pj_exports(B):
 
 PJ_EXPORTS_FORA = []      # MP4 de <export>/ que o pj_exports deixou de fora na última chamada (cópia da sala, versão anterior)
 
+PJ_SAIDAS_AUTO = re.compile(r"^(mix_|camadas_|checklist_)|^(segmentos|qa_clipes|painel|checagens|ENTREGA_LIBERADA)\.json$"
+                            r"|^tempo\.jsonl$")
+PJ_SAIDAS_AUTO_DIR = {"qa_clipes", "checklist_previa", "eventos", "casamento"}
+
 def pj_insumos(B):
-    """Arquivos dos quais o export depende: brutos, áudio, elementos e auto."""
+    """Arquivos dos quais o export depende: brutos, áudio, elementos, auto (menos o que é saída) e a config do job.
+    Auditoria 02/12/2026: o checar e o painel gravam na auto depois do export e o `fazer` refazia o final à toa."""
     out = []
-    for nome in list(BRUTOS) + [AUDIO, ELEMENTOS, AUTO]: out += pj_arquivos(f"{B}/{nome}")
+    for nome in list(BRUTOS) + [AUDIO, ELEMENTOS]: out += pj_arquivos(f"{B}/{nome}")
+    auto = f"{B}/{AUTO}"
+    for f in pj_arquivos(auto):
+        rel = os.path.relpath(f, auto).replace("\\", "/").split("/")
+        if rel[0] in PJ_SAIDAS_AUTO_DIR or (len(rel) == 1 and PJ_SAIDAS_AUTO.search(rel[0])): continue
+        out.append(f)
+    if os.path.exists(f"{B}/{CFG}"): out.append(f"{B}/{CFG}")
     return out
 
 def pj_desatualizado(B, mp4, insumos=None):
@@ -126,7 +137,7 @@ def cmd_fazer_pastas(a):
 
 
 # ---------------------------------------------------------------- checar
-PJ_TODAS = ["freeze", "lascas", "ritmo", "energia", "quadros", "qc", "lint", "checklist"]   # checklist: Frente 4 (13/11/2026)
+PJ_TODAS = ["freeze", "lascas", "ritmo", "energia", "voz", "quadros", "qc", "lint", "checklist"]   # checklist: Frente 4 (13/11/2026)
 
 def pj_uso(msg):
     """Erro de uso ou de execução do checar: mensagem no stderr e código 2 (0 = passou, 1 = checagem falhou)."""
@@ -284,12 +295,61 @@ def pj_lascas(B, mp4, loc):
     return n == 0, (f"{n} plano(s) de até {m[2]} quadros" + (": " + "; ".join(re.sub(r"\s+", " ", l.split("(antes")[0]).strip() for l in linhas[:4]) if linhas else "")
                     + (" (com posições do b-roll)" if pos and n == 0 else ""))
 
+def pj_talking_head(B, mp4):
+    """[(t0, t1)] de avatar falando no vídeo (Fefo, 27/11/2026: falso positivo que ele dispensava em todo job com avatar,
+    M1WK3B8 V1-V7). Chave "talking_head" no job.json/batch.json ou no <auto>/plano.json:
+      "talking_head": [{"video": "Hook1", "t0": 15.7, "t1": 248.1, "fonte": "04_clipes/avatar_corpo.mp4"}]
+    "video" (trecho do nome do arquivo) é opcional. "fonte" é o clipe do avatar, relativo à pasta do job (aceita glob), e
+    tem de existir: sem ela a entrada não vale. Freeze e ritmo dentro desses trechos viram aviso, não somem."""
+    out = []; nome = os.path.basename(mp4).lower()
+    for arq in (f"{B}/{CFG}", f"{B}/{AUTO}/plano.json"):
+        try: lst = json.load(open(arq, encoding="utf-8-sig")).get("talking_head") or []
+        except (OSError, ValueError, AttributeError): continue
+        for e in lst if isinstance(lst, list) else []:
+            if not isinstance(e, dict): continue
+            if e.get("video") and str(e["video"]).lower() not in nome: continue
+            fonte = str(e.get("fonte") or "").strip()
+            if not fonte or not glob.glob(os.path.join(B, fonte)): continue
+            try: out.append((float(e["t0"]), float(e["t1"])))
+            except (KeyError, TypeError, ValueError): continue
+    return out
+
+def _dentro_th(a, b, th, folga=0.2):
+    return any(t0 - folga <= a and b <= t1 + folga for t0, t1 in th)
+
+def pj_freeze_job(B, mp4, loc):
+    """pj_freeze com os trechos de talking head do job como aviso (o resto segue falha)."""
+    ok, motivo, trechos = pj_freeze(loc)
+    th = pj_talking_head(B, mp4)
+    if ok in (True, "erro") or not th: return ok, motivo
+    fora, avisos = [], []
+    for t in trechos:
+        x = re.match(r"([\d.]+)s (?:por ([\d.]+)s|até o fim)", t)
+        if x:
+            a = float(x[1]); b = a + float(x[2]) if x[2] else a + 0.4
+            if _dentro_th(a, b, th): avisos.append(t); continue
+        fora.append(t)
+    if not avisos: return ok, motivo
+    txt = (f"{len(fora)} trecho(s) congelado(s): " + "; ".join(fora[:6]) if fora else "nenhum quadro congelado fora do talking head")
+    return (not fora), txt + f" (aviso: {len(avisos)} no talking head declarado; confira no ouvido e no olho)"
+
 def pj_ritmo(B, mp4, loc):
     s = pj_script_checagem("ritmo")
     if not s: return "erro", "ritmo.py não encontrado"
     rc, saida = pj_roda([sys.executable, s, loc, "--limite", "3.0"])
     linhas = [l.strip() for l in saida.strip().splitlines()]
     if rc not in (0, 1): return "erro", "ritmo.py falhou: " + (linhas[-1][:120] if linhas else "sem saída")
+    th = pj_talking_head(B, mp4) if rc == 1 else []
+    if th:                                       # trecho longo dentro do talking head declarado: aviso (27/11/2026)
+        def _s(t): m, _, s_ = t.partition(":"); return int(m) * 60 + float(s_)
+        fora, av = [], 0
+        for l in linhas[1:]:
+            x = re.match(r"(\d+:[\d.]+) a (\d+:[\d.]+)", l)
+            if x and _dentro_th(_s(x[1]), _s(x[2]), th): av += 1
+            else: fora.append(l)
+        if av:
+            return (not fora), (f"{len(fora)} trecho(s) acima de 3 s fora do talking head" + (" — " + "; ".join(fora[:3]) if fora else "")
+                                + f" (aviso: {av} no talking head declarado)")
     return rc == 0, (linhas[0].split(": ", 1)[-1] if linhas else "sem saída") + ("" if rc == 0 else " — " + "; ".join(linhas[1:4]))
 
 def pj_energia(B, mp4, loc):
@@ -322,10 +382,27 @@ def pj_energia(B, mp4, loc):
     if rc not in (0, 1): return "erro", "energia.py falhou: " + (linhas[-1][:120] if linhas else "sem saída")
     return rc == 0, (linhas[-1][:260] if linhas else "sem saída")
 
+def pj_voz(B, mp4, loc):
+    """Voz única no VO (Fefo, 29/11/2026; notas do Dan na M2WK3B2 V7): ECAPA por trecho de 1,6 s contra a voz do
+    vídeo. Troca = falha com o tempo. Vozes esperadas: "vozes" no job.json (padrão 1). Roda também na prévia."""
+    s = pj_script_checagem("voz_unica")
+    if not s: return "erro", "voz_unica.py não encontrado"
+    cmd = [sys.executable, s, loc]
+    try:
+        v = json.load(open(f"{B}/job.json", encoding="utf-8")).get("vozes") if os.path.exists(f"{B}/job.json") else None
+        if v: cmd += ["--vozes", str(int(v))]
+    except Exception: pass
+    rc, saida = pj_roda(cmd); linhas = [l.strip() for l in saida.strip().splitlines() if l.strip()]
+    if rc not in (0, 1): return "erro", "voz_unica.py falhou: " + (linhas[-1][:120] if linhas else "sem saída")
+    det = "; ".join(l for l in linhas if l.startswith("✖"))[:200]
+    resumo = next((l for l in reversed(linhas) if l.startswith(("voz única", "pulada")) or "troca(s) de voz" in l), linhas[-1] if linhas else "sem saída")
+    return rc == 0, resumo[:200] + (" — " + det if det else "")
+
 def pj_quadros(B, mp4, loc):
     s = pj_script_checagem("conferir_quadros")
     if not s: return "erro", "conferir_quadros.py não encontrado"
-    rc, saida = pj_roda([sys.executable, s, loc]); linhas = [l.strip() for l in saida.strip().splitlines() if l.strip()]
+    pj = os.path.splitext(mp4)[0] + ".planos.json"      # CURTO dentro de plano reamostrado vira aviso (01/12/2026)
+    rc, saida = pj_roda([sys.executable, s, loc] + (["--planos", pj] if os.path.exists(pj) else [])); linhas = [l.strip() for l in saida.strip().splitlines() if l.strip()]
     if rc not in (0, 1): return "erro", "conferir_quadros.py falhou: " + (linhas[-1][:120] if linhas else "sem saída")
     if rc == 0: return True, "sem tela preta, plano curto, piscada nem resolução fora de 720"
     ocorr = [l for l in linhas if l.startswith(("PRETO", "CURTO", "PISCADA"))]; conta = {k: sum(1 for l in ocorr if l.startswith(k)) for k in ("PRETO", "CURTO", "PISCADA")}
@@ -357,8 +434,9 @@ def pj_qc(B, mp4, loc):
     if not ass: ass = _ass_hf(B, mp4); do_hf = bool(ass)   # HyperFrames: legendas do montagem_hf.json (22/11/2026)
     if not ass: return None, f"sem .ass do export em {AUTO}/ nem ao lado do vídeo (qc_export precisa da legenda)"
     saida = os.path.join(tempfile.gettempdir(), "qc_" + re.sub(r"[^A-Za-z0-9]+", "_", os.path.splitext(os.path.basename(mp4))[0]))
-    fila = os.path.expanduser("~/bin/fila.cmd" if os.name == "nt" else "~/bin/fila")   # Windows: o `fila` é bash (WinError 193; 22/11/2026)
-    cmd = ([fila] if os.path.exists(fila) else []) + [sys.executable, s, loc, ass, "--saida", saida]
+    # sem `fila` aqui, como no checklist: o checar já roda na fila, e o qc numa 2ª fila segurava a vaga do pai
+    # esperando outra (auditoria 02/12/2026)
+    cmd = [sys.executable, s, loc, ass, "--saida", saida]
     voz = os.path.join(os.path.dirname(ass), "dialogo16k.wav")
     if os.path.exists(voz): cmd += ["--voz", voz]
     rc, texto = pj_roda(cmd); linhas = [l.strip() for l in texto.strip().splitlines() if l.strip()]
@@ -375,12 +453,12 @@ def pj_qc(B, mp4, loc):
 
 def pj_local(mp4, pasta):
     """Cópia local do vídeo para as checagens (o Drive em streaming é lento para o ffmpeg ler quatro vezes). Mesmo nome de arquivo."""
-    if "CloudStorage" not in os.path.abspath(mp4): return mp4
+    if os.path.normcase(os.path.abspath(mp4)).startswith(os.path.normcase(tempfile.gettempdir())): return mp4
     os.makedirs(pasta, exist_ok=True); dst = os.path.join(pasta, os.path.basename(mp4))
     if not os.path.exists(dst) or os.path.getsize(dst) != os.path.getsize(mp4): shutil.copyfile(mp4, dst)
     return dst
 
-PJ_FN = {"lascas": pj_lascas, "ritmo": pj_ritmo, "energia": pj_energia, "quadros": pj_quadros, "qc": pj_qc}
+PJ_FN = {"lascas": pj_lascas, "ritmo": pj_ritmo, "energia": pj_energia, "voz": pj_voz, "quadros": pj_quadros, "qc": pj_qc}
 
 def pj_checklist_ativo():
     return bool(FICHA.get("checklist", {}).get("ativo")) or os.environ.get("FLUXO_CHECKLIST_FORCAR") == "1"
@@ -411,15 +489,19 @@ def pj_checklist(B, videos):
                              (f"{e.get('versao')}: vermelho no(s) item(ns) {', '.join(verm)}" if verm else e.get("motivo", "sem checklist")))}
     return out
 
+PJ_ITENS_PREVIA = "1,3,6"      # itens do checklist da Louise que rodam na prévia (--baratas)
+
 def pj_checklist_baratas(B, videos):
     """Itens 3 (VO limpa: pausa no mix, palavra) e 6 (notas) do checklist da Louise na prévia (--baratas). São rápidos
     e foram os que recusaram a entrega da M1WK3B6 duas vezes depois do OK do Fefo (17/11/2026). Grava em
-    <auto>/checklist_previa/, fora dos checklist_V<k>.json: não conta para a trava da entrega, que segue no export final."""
+    <auto>/checklist_previa/, fora dos checklist_V<k>.json: não conta para a trava da entrega, que segue no export final.
+    27/11/2026 (Fefo: "faz o 5º"): o item 1 (texto na área segura, OCR) também roda aqui. Em 10 dias, 31 entregas foram
+    recusadas só no render final, muitas por L1 (título fora do 1:1, legenda no rosto). Na prévia o conserto é barato."""
     s = pj_script_checagem("checklist")
     if not s: return {v: {"ok": "erro", "motivo": "checklist.py não encontrado"} for v in videos}
     saida = os.path.join(B, AUTO, "checklist_previa")
     antes = {f: os.path.getmtime(f) for f in glob.glob(os.path.join(glob.escape(saida), "checklist_*.json"))}
-    rc, texto = pj_roda([sys.executable, "-X", "utf8", s, B] + videos + ["--so", "3,6", "--saida", saida])
+    rc, texto = pj_roda([sys.executable, "-X", "utf8", s, B] + videos + ["--so", PJ_ITENS_PREVIA, "--saida", saida])
     print("\n".join("  │ " + l for l in texto.rstrip().splitlines() if l.strip()), flush=True)
     if rc not in (0, 1):
         return {v: {"ok": "erro", "motivo": "checklist.py falhou (código %s)" % rc} for v in videos}
@@ -431,10 +513,10 @@ def pj_checklist_baratas(B, videos):
     out = {}
     for v in videos:
         r = vids.get(os.path.normcase(os.path.abspath(v)))      # caminho inteiro: o mesmo nome pode estar em duas versões
-        if not r: out[v] = {"ok": "erro", "motivo": "sem resultado dos itens 3 e 6"}; continue
+        if not r: out[v] = {"ok": "erro", "motivo": f"sem resultado dos itens {PJ_ITENS_PREVIA}"}; continue
         ruins = sorted((k for k, it in r.get("itens", {}).items() if not it.get("ok")), key=int)
         out[v] = {"ok": not ruins, "itens": {k: it.get("ok") for k, it in r.get("itens", {}).items()},
-                  "motivo": "itens 3 e 6 verdes (o resto do checklist roda no export final)" if not ruins else
+                  "motivo": f"itens {PJ_ITENS_PREVIA} verdes (o resto do checklist roda no export final)" if not ruins else
                             ("vermelho no(s) item(ns) " + ", ".join(ruins) + ": " + " | ".join(
                                 o["msg"] for k in ruins for o in r["itens"][k].get("ocorrencias", []) if o.get("nivel") == "erro"))[:240]}
     return out
@@ -455,7 +537,7 @@ def cmd_checar(a):
     if getattr(a, "baratas", False):     # prévia de ajuste (Fefo, 16/11/2026): só as baratas; qc e checklist no export final
         ck36 = "checklist" in ficha        # itens 3 e 6 do checklist são baratos: rodam já na prévia (M1WK3B6, 17/11/2026)
         ficha = [x for x in ficha if x not in ("qc", "checklist")]
-        print("(--baratas: sem qc; do checklist só os itens 3 e 6. O resto roda no export final, antes da entrega)" if ck36 else
+        print(f"(--baratas: sem qc; do checklist só os itens {PJ_ITENS_PREVIA}. O resto roda no export final, antes da entrega)" if ck36 else
               "(--baratas: sem qc e sem checklist; eles rodam no export final, antes da entrega)")
     so_lint = ficha == ["lint"]
     if so_lint: videos = []
@@ -494,7 +576,7 @@ def cmd_checar(a):
         nome = os.path.relpath(v, B) if v.startswith(B + os.sep) else v
         print(f"\n{nome}", flush=True); linha = {}; loc = locs[v] = pj_local(v, tmp)
         for c in leves:
-            ok, motivo = (pj_freeze(loc)[:2] if c == "freeze" else PJ_FN[c](B, v, loc))
+            ok, motivo = (pj_freeze_job(B, v, loc) if c == "freeze" else PJ_FN[c](B, v, loc))
             print(f"  {marca(ok)} {c:8s} {motivo}", flush=True)
             linha[c] = {"ok": ok, "motivo": motivo}; conta(ok)
         resultado.append({"video": v, "checagens": linha})
@@ -519,16 +601,16 @@ def cmd_checar(a):
             r["checagens"]["checklist"] = x; conta(x["ok"])
             print(f"  {marca(x['ok'])} {'checklist':8s} {os.path.basename(r['video'])[-40:]}: {x['motivo']}", flush=True)
     if ck36 and videos:                  # na prévia, mesmo com falha nas outras baratas: tudo o que é barato aparece de uma vez
-        print("\nchecklist da Louise na prévia: itens 3 (VO limpa) e 6 (notas)", flush=True)
+        print(f"\nchecklist da Louise na prévia: itens {PJ_ITENS_PREVIA} (texto na área segura, VO limpa, notas)", flush=True)
         ck = pj_checklist_baratas(B, videos)
         for r in resultado:
             x = ck.get(r["video"], {"ok": "erro", "motivo": "sem resultado"})
             r["checagens"]["checklist_3_6"] = x; conta(x["ok"])
-            print(f"  {marca(x['ok'])} {'ck 3+6':8s} {os.path.basename(r['video'])[-40:]}: {x['motivo']}", flush=True)
+            print(f"  {marca(x['ok'])} {'ck previa':8s} {os.path.basename(r['video'])[-40:]}: {x['motivo']}", flush=True)
     print(f"\nResumo: {len(videos)} vídeo(s), {falhas} falha(s)" + (f", {erros} erro(s) de execução (!)" if erros else "") + (f", {puladas} checagem(ns) puladas (-)" if puladas else "")
           + (". Tudo certo; assistir no celular do começo ao fim ainda é do Fefo/revisor." if not (falhas or erros) else ""))
     if a.json:
         os.makedirs(f"{B}/{AUTO}", exist_ok=True)
-        json.dump({"cliente": CLIENTE, "checagens": ficha, "lint": lint, "resultado": resultado}, open(f"{B}/{AUTO}/checagens.json", "w"), indent=1, ensure_ascii=False)
+        json.dump({"cliente": CLIENTE, "checagens": ficha, "lint": lint, "resultado": resultado}, open(f"{B}/{AUTO}/checagens.json", "w", encoding="utf-8"), indent=1, ensure_ascii=False)
         print(f"gravei {AUTO}/checagens.json")
     sys.exit(2 if erros else 1 if falhas else 0)

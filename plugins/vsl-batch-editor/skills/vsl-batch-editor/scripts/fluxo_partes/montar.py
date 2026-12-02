@@ -1,4 +1,5 @@
 # Parte do fluxo.py: montagem final do AD. Roda no mesmo espaço de nomes do fluxo.py (não importar sozinho).
+import threading   # trava do hook<n>.mp4 dividido por hook e hold (02/12/2026)
 import linha_do_tempo as LDT   # LDT.locais: overlay do Drive vira cópia no TEMP antes do ffmpeg (18/11/2026)
 
 
@@ -338,6 +339,9 @@ def trava_ad(B, p, n, plan=None, HD=None, T=None):
     return TT.trava(_planos_trava(B, plano, p, n, plan, HD, T), FPS, f"AD{n}_{p}", T, plano.get("aceitar_lasca", []), ad=f"AD{n}_{p}")
 
 
+_HOOK_TRAVA, _HOOK_FEITO = {}, set()     # hook<n>.mp4 já codificado neste processo (N7)
+
+
 def montar(B, p, n, janela=None):
     """Monta o AD<n>_<p> inteiro (modo antigo) ou, com `janela`, só um pedaço dele num intermediário (modo por segmentos,
     Fefo 17/11/2026, ver montar_por_segmentos): janela = {"parte": "hook"|"hold", "saida": <.mkv>, "trilha_ofs": s,
@@ -349,17 +353,23 @@ def montar(B, p, n, janela=None):
     if est["layout"] == "cartao":
         import cartao; return cartao.montar(sys.modules[__name__], B, p, n)
     # por segmentos: pasta própria por pedaço (hook e hold rodam ao mesmo tempo; Fefo, 17/11/2026)
-    tmp = tmp_montar(B, f"_tmp_{janela['parte']}_AD{n}_{p}") if janela else tmp_montar(B); os.makedirs(tmp, exist_ok=True)
+    tmp = tmp_montar(B, f"_tmp_{janela['parte']}_AD{n}_{p}") if janela else tmp_montar(B, f"_tmp_montar_AD{n}_{p}"); os.makedirs(tmp, exist_ok=True)
     segs = g30(json.load(open(corte(B, fala_stem(f, pm))))); hook = f"{tmp}/hook{n}.mp4"
+    if janela:   # um encode do hook por AD e processo, dividido por hook e hold (auditoria 02/12/2026)
+        hd = tmp_montar(B, f"_tmp_hookmp4_AD{n}_{p}"); os.makedirs(hd, exist_ok=True); hook = f"{hd}/hook{n}.mp4"
     import qa_clipes                                                        # QA dos clipes antes de montar (Fefo, 23/11/2026)
     qa_clipes.exige(B, [fala_mp4(B, f, pm)] + _clipes_do_ad(B, plano, p, n), f"AD{n}_{p}")
     prepara_fontes([fala_mp4(B, f, pm)] + _clipes_do_ad(B, plano, p, n))     # 60 fps: clipes de 24 interpolados uma vez (cache)
     fc = ";".join(f"[0:v]{vtrim(s, e)[0]},scale=720:1280{punch(plano, i)},fps={FPS}{vtrim(s, e)[1]},setsar=1[v{i}];[0:a]atrim={s}:{e},asetpts=PTS-STARTPTS{afade(e - s)}{ganho(f, pm)},aresample=44100,aformat=channel_layouts=stereo[a{i}]" for i, (s, e) in enumerate(segs))
     fc += ";" + "".join(f"[v{i}][a{i}]" for i in range(len(segs))) + f"concat=n={len(segs)}:v=1:a=1[v][a]"
-    subprocess.run([FF, "-nostdin", "-v", "error", "-y", "-i", fonte(fala_mp4(B, f, pm)), "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
-                    "-c:v", "libx264", "-crf", "18", "-c:a", "aac", "-b:a", "192k", hook], check=True)
+    with _HOOK_TRAVA.setdefault(hook, threading.Lock()):
+        if hook not in _HOOK_FEITO:
+            subprocess.run([FF, "-nostdin", "-v", "error", "-y", "-i", fonte(fala_mp4(B, f, pm)), "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+                            "-c:v", "libx264", "-crf", "18", "-c:a", "aac", "-b:a", "192k", hook], check=True)
+            if janela: _HOOK_FEITO.add(hook)
     plan, HD = segmentos(B, p, n)
-    json.dump(plan, open(f"{B}/{AUTO}/broll_posicoes_AD{n}_{p}.json", "w"), indent=1)
+    if not janela or janela["parte"] == "hook":
+        json.dump(plan, open(f"{B}/{AUTO}/broll_posicoes_AD{n}_{p}.json", "w"), indent=1)
     sub = f"{tmp}/AD{n}_{p}.srt"; shutil.copy(L(B, f"AD{n}_{p}.srt"), sub)
     if plano.get("estilo", {}).get("legenda", {}).get("caixa_alta"):      # legenda em caixa alta (ref BATCH#2480)
         escrever_srt([(a, b, t.upper()) for a, b, t in ler_srt(sub)], sub)
@@ -454,8 +464,15 @@ def montar(B, p, n, janela=None):
         import elementos_hook as EH2
         png = f"{B}/{hc['png']}".replace("{p}", p)     # "{p}" = card por marca (BATCH#3846)
         if not os.path.exists(png): EH2.hook_card(hc["linhas"], plano.get("estilo", {}).get("hook_card", {}), png)
+        # estilo.hook_card_ate_corte (4680 V3, QC: "caption extends beyond the scene"): o card sai no ultimo quadro antes do corte
+        # para a 1a cena que nao e do hook (o hook acaba 0,08 s depois do corte do b-roll e o card ficava 2-3 quadros sobre a cena nova)
+        hc_fim = HD
+        if plano.get("estilo", {}).get("hook_card_ate_corte"):
+            import math
+            cortes_h = [a0 for cid0, a0, b0, _ in plan if cen.get(cid0, {}).get("tipo") != "hook" and 0 < a0 < HD]
+            if cortes_h: hc_fim = min(HD, (math.ceil(min(cortes_h) * FPS - 1e-6) - 0.5) / FPS)
         jc = ins.count("-i"); ins += ["-loop", "1", "-framerate", str(FPS), "-t", f"{HD:.3f}", "-i", png]
-        g.append(f"[{cur}][{jc}:v]overlay=0:0:eof_action=pass:format=auto:enable='between(t,0,{HD:.3f})'[hcard]"); cur = "hcard"
+        g.append(f"[{cur}][{jc}:v]overlay=0:0:eof_action=pass:format=auto:enable='between(t,0,{hc_fim:.4f})'[hcard]"); cur = "hcard"
     # elementos de hook (modulos/hooks.md, scripts/elementos_hook.py), por baixo da legenda:
     # estilo.barra_tempo = barra de progresso dos marcos no topo (tipo A, ref NoMore), troca pelo texto da legenda;
     # estilo.tag_nativa = legenda "nativa" estilo Snapchat nos primeiros segundos do hook (tipo F, ref Pureskin)
@@ -629,7 +646,7 @@ def _janela(B, plano, p, n, janela, ins, g, trilha, cfg, hq, ts, tl, HD, DP, ext
 def _chaves_segmentos(B, plano, cfg, p, n):
     """(chave_hook, fontes_hook, chave_hold, fontes_hold, info): tudo o que muda cada pedaço e nada do outro."""
     f, pm, hs = hook_marca(plano, n, p); cen = {c["id"]: c for c in plano["cenas"]}
-    if any(c.get("formato") == "inset" for c in plano["cenas"]) and not os.path.exists(f"{tmp_montar(B)}/hook{n}.mp4"):
+    if any(c.get("formato") == "inset" for c in plano["cenas"]) and not os.path.exists(hook_tmp(B, p, n)):
         print("   (inset no plano: as emendas do avatar saem da previsão até a 1ª montagem)")
     plan, HD = segmentos(B, p, n)
     evs = ler_srt(L(B, f"AD{n}_{p}.srt")); r3 = lambda x: round(float(x), 3)
@@ -662,7 +679,7 @@ def _chaves_segmentos(B, plano, cfg, p, n):
     f_hook = [fala_mp4(B, f, pm)] + [x for cid, a, b, fl in plan if a < HD - 0.01 for x in arq(cid, fl)] + trilha
     if hc: f_hook.append(f"{B}/{hc['png']}".replace("{p}", p))
     k_hold = {"parte": "hold", "PL": pulo_hold(B, plano, p, n), "falas": falas_hold(plano),
-              "inicio": r3(HD), "fim": r3(fim_v - HD), "DP": r3(DP), "ext": r3(ext), "comum": comum,
+              "fim": r3(fim_v - HD), "DP": r3(DP), "ext": r3(ext), "comum": comum,
               "legenda": [[r3(a - HD), r3(b - HD), t] for a, b, t in evs if b > HD + 0.01],
               "cenas": [[cid, r3(a - HD), r3(b - HD), cen.get(cid, {})] for cid, a, b, _ in plan if b + 0.1 > HD + 0.01],
               "estilo": es, "header": plano.get("header") if es.get("header_ate_fim") else None,
@@ -737,7 +754,7 @@ def montar_por_segmentos(B, p, n, forcar=()):
         return ins[2 * k:], g, cur
     out = export(B, plano, p, n); os.makedirs(os.path.dirname(out), exist_ok=True)
     lufs = cfg.get("audio", {}).get("loudness_lufs", -20)
-    tmp = tmp_montar(B, "_tmp_final"); os.makedirs(tmp, exist_ok=True)
+    tmp = tmp_montar(B, f"_tmp_final_AD{n}_{p}"); os.makedirs(tmp, exist_ok=True)
     trava_ad(B, p, n, plan, HD, fim_v)       # trava da linha do tempo do AD inteiro antes do final (18/11/2026)
     guarda_export_anterior(B, out)      # export anterior -> 09_export/_old/V<k>/ antes de gravar (4680, 23/11/2026)
     LDT.final([hook, hold], out, lufs, -1.5, 720, 1280, banner, _codec_final(["-c:v", "libx264", "-preset", "medium", "-crf", "20"]), tmp)

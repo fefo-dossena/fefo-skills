@@ -17,6 +17,11 @@ Erros (cada um com tempo mm:ss, fonte e correção sugerida):
   buraco / sobreposição entre planos
   repetida    mesmo trecho de fonte usado 2x
   salto       trecho que contém um salto interno do clipe de origem (saltos_da_fonte, cache por hash)
+  lasca da fonte  (plano com "editada": fonte = export anterior do job; 01/12/2026) o corte da fonte vira corte da
+              saída e só recusa se deixar pedaço < 12 quadros. Plano com "mapa" ([[t_fonte, t_saida], ...]: velocidade
+              por plano ou âncoras internas) conta como UM plano; o tempo dos saltos segue o mapa.
+              Também recusa texto/caixa gravados da fonte editada que trocam a 1-3 quadros da borda do plano
+              (trocas_de_camada, cache por hash; 01/12/2026).
 Escape: `aceitar_lasca` no plano (EV plano.json, TS job.json): [{"t": "mm:ss" | "<segmento>@mm:ss", "ad": opcional,
 "motivo": "..."}]. Grave com: py trava_timeline.py aceitar <plano.json|job.json> <mm:ss> "<motivo>" [--ad AD1_neurobella]
 
@@ -121,6 +126,50 @@ def saltos_da_fonte(arq):
     return sal
 
 
+CACHE_TROCAS = os.path.join(os.path.dirname(CACHE_SALTOS), "trocas_camada")
+VERSAO_TROCAS = 3
+TROCA_BORDA = 3             # quadros: texto/caixa gravados que mudam até aqui da borda do plano = sobra de 1-3 quadros
+
+
+def trocas_de_camada(arq):
+    """Trocas LOCAIS de um export anterior (01/12/2026, M2WK3B2 V9: a caixa vermelha do Hook 1 sumiu 1 quadro depois do
+    corte da V7). Texto, caixa ou legenda gravados mudam numa área pequena, sem virar salto da imagem inteira. Mede a
+    diferença por bloco (grade 6x8 em 90x160), tira a mediana dos blocos (corte da imagem inteira) e marca o pico
+    isolado do bloco que mais muda. Cache por hash."""
+    if not arq or not os.path.isfile(arq) or arq.lower().endswith((".png", ".jpg", ".jpeg", ".webp")): return []
+    try: h = _hash_arq(arq)
+    except OSError: return []
+    cj = os.path.join(CACHE_TROCAS, h + ".json")
+    if os.path.exists(cj):
+        try:
+            c = json.load(open(cj, encoding="utf8"))
+            if c.get("v") == VERSAO_TROCAS: return c["trocas"]
+        except (ValueError, KeyError): pass
+    import numpy as np
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate",
+                        "-of", "csv=p=0", arq], capture_output=True, text=True)
+    try: a, _, b = r.stdout.strip().split(",")[0].partition("/"); fps = float(a) / float(b or 1)
+    except (ValueError, ZeroDivisionError): fps = 30.0
+    raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", arq, "-an", "-vf", "scale=90:160,format=gray",
+                          "-f", "rawvideo", "-"], capture_output=True).stdout
+    tro = []
+    if len(raw) >= 3 * 14400:
+        fr = np.frombuffer(raw[: len(raw) // 14400 * 14400], np.uint8).reshape(-1, 160, 90).astype(np.float32)
+        d = np.abs(np.diff(fr, axis=0)).reshape(-1, 8, 20, 6, 15).mean(axis=(2, 4))      # (n-1, 8 linhas, 6 colunas)
+        dd = d.reshape(len(d), -1)
+        m = dd.max(axis=1) - np.median(dd, axis=1); J = max(3, int(round(fps / 2)))   # o que muda na imagem toda (corte) sai
+        g = dd.mean(axis=1)                                   # corte da imagem inteira no quadro vizinho não conta
+        corte = [g[i] > 12 and g[i] > 3 * np.median(g[max(0, i - J):i + J]) for i in range(len(g))]
+        for i in range(1, len(m) - 1):
+            viz = np.r_[m[max(0, i - J):i], m[i + 1:i + 1 + J]]
+            if corte[i]: continue
+            if m[i] > 25 and m[i] > 4 * (np.median(viz) + 1) and (m[i - 1] < 0.5 * m[i] or corte[i - 1])                     and (m[i + 1] < 0.5 * m[i] or corte[i + 1]):
+                tro.append(round((i + 1) / fps, 3))
+    os.makedirs(CACHE_TROCAS, exist_ok=True)
+    json.dump({"v": VERSAO_TROCAS, "arquivo": os.path.basename(arq), "fps": fps, "trocas": tro}, open(cj, "w", encoding="utf8"))
+    return tro
+
+
 # ---------------------------------------------------------------- aceitas
 def _seg(t):
     """'mm:ss' ou 'mm:ss.d' -> (s, tolerância)."""
@@ -142,6 +191,17 @@ def _aceita(e, aceitas, papel=None, ad=None):
 
 
 # ---------------------------------------------------------------- a trava
+def _src2out(p, t, s0, s1):
+    """Tempo da fonte -> s desde o início do plano. Plano com mapa (01/12/2026: velocidade por plano ou âncoras
+    internas, [[t_fonte, t_saida], ...]) segue o mapa por partes; sem mapa, linear de s0..s1 para ini..fim."""
+    m = p.get("mapa")
+    if m:
+        for (a, o), (b, o2) in zip(m, m[1:]):
+            if t <= b: return o + (t - a) * (o2 - o) / max(1e-9, b - a)
+        return m[-1][1]
+    return (t - s0) * (float(p["fim"]) - float(p["ini"])) / max(1e-9, s1 - s0)
+
+
 def conferir(planos, fps, dur_total=None, aceitas=(), saltos=True, papel=None, ad=None):
     fps = float(fps); K = fps / 30; MIN = int(round(12 * K)); q = lambda t: int(round(t * fps))
     ps = [_norm(p) for p in planos]
@@ -194,9 +254,36 @@ def conferir(planos, fps, dur_total=None, aceitas=(), saltos=True, papel=None, a
                     "desacelere até ~0,6x ou use outro clipe/trecho")
         usados.setdefault(p["fonte"], []).append((s0, s1, p))
         if saltos:
-            for t in saltos_da_fonte(p["fonte"]) if isinstance(p["fonte"], str) else []:
-                if s0 + 1.0 / fps < t < s1 - 1.0 / fps:
-                    err("salto", p["ini"] + (t - s0), p, f"o trecho {s0:.2f}-{s1:.2f} s de {_nome(p)} passa pelo salto do clipe em {t:.2f} s",
+            sal_f = saltos_da_fonte(p["fonte"]) if isinstance(p["fonte"], str) else []
+            dentro = [t for t in sal_f if s0 + 1.0 / fps < t < s1 - 1.0 / fps]
+            if p.get("editada") or p.get("multiplano"):
+                # multiplano (02/12/2026, M9WK1B9): take do Seedance com vários planos; o corte interno é do take e vale
+                # como corte da saída, igual à fonte editada (só a lasca recusa)
+                # 01/12/2026 (M2WK3B2 V9, 1 quadro da caixa do Hook 1 no começo do C01): o corte a 1 quadro da borda
+                # também conta; é a lasca mais comum de fonte editada
+                dentro = [t for t in sal_f if s0 + 0.25 / fps < t < s1 - 0.25 / fps]
+                # fonte = export anterior do próprio job (01/12/2026, M2WK3B2 V9): cada corte dela vira corte da saída.
+                # Não recusa o corte; recusa a LASCA que ele deixa (pedaço < 12 quadros entre corte e borda ou entre cortes).
+                bordas = [float(p["ini"])] + [float(p["ini"]) + _src2out(p, t, s0, s1) for t in dentro] + [float(p["fim"])]
+                for x, y in zip(bordas, bordas[1:]):
+                    n = q(y) - q(x)
+                    if 0 < n < MIN:
+                        err("lasca da fonte", x, p, f"{n} quadros entre cortes da fonte {'editada' if p.get('editada') else 'multiplano'} {_nome(p)}",
+                            "leve a borda do plano para o corte da fonte, ou para 12+ quadros longe dele")
+                # texto/caixa gravados da fonte editada que trocam a 1-3 quadros da borda do plano (01/12/2026, M2WK3B2
+                # V9: corte da V7 em 4,833 s e a caixa do Hook 1 só some em 4,867 s): sobra da camada do plano vizinho
+                for t in (trocas_de_camada(p["fonte"]) if p.get("editada") else []):
+                    if not s0 - 0.25 / fps < t < s1 + 0.25 / fps or any(abs(t - x) < 0.5 / fps for x in sal_f): continue
+                    o = float(p["ini"]) + _src2out(p, t, s0, s1)
+                    for borda in (float(p["ini"]), float(p["fim"])):
+                        n = abs(q(o) - q(borda))
+                        if 0 < n <= TROCA_BORDA:
+                            err("lasca da fonte", min(o, borda), p, f"texto/caixa gravados de {_nome(p)} trocam {n} quadro(s) "
+                                f"{'depois do início' if borda == float(p['ini']) else 'antes do fim'} do plano (fonte {t:.3f} s)",
+                                "leve a borda do plano para depois da troca (início) ou para antes dela (fim)")
+            else:
+                for t in dentro:
+                    err("salto", p["ini"] + _src2out(p, t, s0, s1), p, f"o trecho {s0:.2f}-{s1:.2f} s de {_nome(p)} passa pelo salto do clipe em {t:.2f} s",
                         "use o trecho antes ou depois do salto (inicio/dur_max) ou aceite com motivo")
     # hook parado (Fefo, 19/11/2026: "Os hooks tem que ter movimento"): mede a FONTE de cada b-roll dos primeiros HOOK_ATE s
     if HOOK_ATE > 0 and (not papel or str(papel).lower().startswith("hook")):

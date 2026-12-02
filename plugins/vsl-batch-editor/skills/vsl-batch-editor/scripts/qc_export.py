@@ -31,6 +31,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import alinha_palavras as al  # noqa: E402
 
+LEG_MIN = 0.25   # s: legenda de fala mais curta que isso não dá para ler (Fefo, 30/11/2026; era sem limite)
+
 FF = os.path.expanduser("~/bin/.ffmpeg-real") if os.path.exists(os.path.expanduser("~/bin/.ffmpeg-real")) else "ffmpeg"
 CURTO = 1.0
 
@@ -110,16 +112,9 @@ def transcreve(video, saida):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import transcricao_cache as tc       # a do checklist, se já rodou (16/11/2026)
     idi = tc.idioma(video)       # batch.json/job.json → plano → "en" (17/11/2026)
-    w = tc.ler(video, idi)
-    if w:
-        w = [list(x) for x in w]; json.dump(w, open(saida / "palavras.json", "w")); return w
-    wav = saida / "_audio16k.wav"
-    subprocess.run([FF, "-v", "error", "-y", "-i", video, "-vn", "-ac", "1", "-ar", "16000", str(wav)], check=True)
-    import checklist      # o mesmo Whisper do checklist (GPU no PC, vocabulário do job, tapa buraco pulado; 16/11/2026)
-    w = [[x, round(a, 3), round(b, 3), round(p, 3)] for x, a, b, p in checklist.transcrever(str(wav), idi, tc.vocabulario(video))]
+    import checklist      # receita única do checklist (silêncio, vocabulário, tapa-buraco; auditoria 02/12/2026)
+    w = [[x, round(a, 3), round(b, 3), round(p, 3)] for x, a, b, p in checklist.palavras_video(video, idi, str(saida))]
     json.dump(w, open(saida / "palavras.json", "w"))
-    wav.unlink()
-    tc.gravar(video, w, idi, "qc_export")
     return w
 
 
@@ -175,6 +170,12 @@ def main():
         fora.append(msg)
     if db_voz is not None:
         rel.append(f"(pela energia da voz: {conferidas} legendas apontadas pela transcrição começam junto com a voz)")
+    # legenda curta demais para ler (M2WK3B2 V8 H2: "year" 0:13,99 ficou 1 quadro na tela; QA 29/11, limite 0,25 s)
+    curtas = [f"  {x:7.2f}  legenda curta: {y - x:.2f} s na tela (mínimo {LEG_MIN:.2f} s): {t}"
+              for (x, y, t), ws in zip(leg, alinhado) if y - x < LEG_MIN and any(w[3] for w in ws)]
+    rel.append(f"LEGENDA CURTA: {len(curtas)} fala(s) com legenda de menos de {LEG_MIN:.2f} s (some antes de dar para ler):")
+    rel += curtas
+    problemas += len(curtas)
     rel.append(f"LEGENDA × VOZ: {len(fora)} de {len(leg)} fora (a transcrição erra começo de palavra depois de pausa: conferir no vídeo):")
     rel += fora
     # palavras ouvidas sem legenda (repetição em emenda, fala a mais)

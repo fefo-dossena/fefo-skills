@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Confere o export quadro a quadro, em cada metade do split:
 tela preta (mesmo de 1 quadro), plano curto e piscada (take que aparece por poucos quadros).
-Uso: conferir_quadros.py arquivo.mp4 [mais.mp4 ...] [--min 8]
+Uso: conferir_quadros.py arquivo.mp4 [mais.mp4 ...] [--min 8] [--planos arquivo.planos.json]
 Sai com código 1 se achar algo; os quadros suspeitos ficam listados com tempo e quadro."""
 import re, subprocess, sys
 import numpy as np
@@ -9,6 +9,7 @@ import numpy as np
 W, H = 108, 192
 # A legenda do meio fica fora das regiões para não contar como corte.
 REGIOES = {"cima": (0, 88), "baixo": (104, 192)}
+PLANOS = None   # --planos <arq.planos.json>
 MIN_PADRAO = 8  # quadros (~0,27 s a 30 fps); em outro fps vira a mesma duração
 FADE_FIM = 1.5  # s: preto contínuo até o fim, deste tamanho ou menos, é o fade-out do export (M1WK4B1, 17/11/2026)
 DIF_TAKE = 8    # diferença média (0-255) para contar como outro take
@@ -83,6 +84,18 @@ def fade_final(escuro, n, fps):
     return set(range(k, n)) if k < n and (n - k) / fps <= FADE_FIM else set()
 
 
+def planos_reamostrados(arq, fps):
+    """Intervalos (quadro_ini, quadro_fim) dos planos com velocidade mudada ("mapa": true no <video>.planos.json da TS;
+    01/12/2026, M2WK3B2 V9). Dentro deles a reamostragem junta passos de movimento rápido e cria "cortes" que não são
+    da montagem: CURTO ali vira aviso."""
+    import json, os
+    pj = PLANOS or os.path.splitext(arq)[0] + ".planos.json"
+    try:
+        return [(round(p["start"] * fps), round(p["end"] * fps)) for p in json.load(open(pj, encoding="utf-8")) if p.get("mapa")]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
 def conferir(arq, minimo):
     q = quadros(arq)
     problemas = 0
@@ -107,12 +120,17 @@ def conferir(arq, minimo):
                   and np.abs(r[a_:b_].mean(axis=0) - r[a_ - 1]).mean() > DIF_TAKE
                   and np.abs(r[a_:b_].mean(axis=0) - r[b_]).mean() > DIF_TAKE
                   and (nome == "cima" or min(hist(r[a_:b_], r[a_ - 1]), hist(r[a_:b_], r[b_])) > DIF_HIST)]
+        ream = planos_reamostrados(arq, fps)
+        dentro = [(a_, n) for a_, n in curtos if any(x < a_ and a_ + n < y for x, y in ream)]
+        curtos = [c for c in curtos if c not in dentro]
         pisc = piscadas(r)
         print(f"  {nome}: {len(cs)} cortes, menor plano {min(limites[i + 1] - limites[i] for i in range(len(limites) - 1))} quadros")
         for i in escuro:
             print(f"    PRETO   {i / fps:7.2f} s (quadro {i})")
         for i, n in curtos:
             print(f"    CURTO   {i / fps:7.2f} s (quadro {i}), {n} quadros")
+        for i, n in dentro:
+            print(f"    aviso: curto dentro de plano reamostrado {i / fps:7.2f} s (quadro {i}), {n} quadros: não conta")
         for i, n in pisc:
             print(f"    PISCADA {i / fps:7.2f} s (quadro {i}), {n} quadros")
         problemas += len(escuro) + len(curtos) + len(pisc)
@@ -125,6 +143,10 @@ if __name__ == "__main__":
     if "--min" in args:
         k = args.index("--min")
         minimo = int(args[k + 1])
+        del args[k:k + 2]
+    if "--planos" in args:      # planos.json do vídeo quando ele é conferido numa cópia (pastas.pj_quadros)
+        k = args.index("--planos")
+        PLANOS = args[k + 1]
         del args[k:k + 2]
     total = sum(conferir(a, minimo) for a in args)
     print("OK: nada encontrado" if not total else f"{total} ocorrências para olhar")

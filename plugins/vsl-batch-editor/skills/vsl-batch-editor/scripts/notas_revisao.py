@@ -55,7 +55,15 @@ def arquivo_notas(B, P, k): return os.path.join(B, P["roteiro"], f"revisao_V{k}.
 def gerar(a):
     B = os.path.abspath(a.batch); ficha = CK.ficha_de(B) or (CK._fichas().get(a.cliente) if a.cliente else None); P = CK.pastas_de(ficha)
     k = int(str(a.versao).lstrip("Vv")); arq = arquivo_notas(B, P, k)
-    coms = json.load(open(a.comentarios, encoding="utf-8"))
+    coms = json.load(open(a.comentarios, encoding="utf-8-sig"))
+    # Cópia no job para o painel mostrar as notas do Frame.io na etapa 02 (Fefo, 26/11/2026). O json de entrada costuma ficar no TEMP.
+    try:
+        dst = os.path.join(B, P["auto"], f"comentarios_frameio_V{k}.json")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.abspath(a.comentarios) != os.path.abspath(dst):
+            json.dump(coms, open(dst, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    except OSError as e:
+        print(f"aviso: não guardei a cópia dos comentários no job ({e})", file=sys.stderr)
     prefs = preferencias(ficha)
     linhas = []
     for c in sorted(coms, key=lambda c: (ad_de(c.get("arquivo")), c.get("t") or (c.get("quadro") or 0) / a.fps)):

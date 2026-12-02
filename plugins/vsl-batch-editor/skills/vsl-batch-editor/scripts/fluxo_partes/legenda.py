@@ -146,8 +146,19 @@ def ler_srt(p):
 def tmp_montar(B, nome="_tmp_montar"):
     """Intermediários da montagem fora do Drive (não sincroniza, não dá timeout entre sessões); apagados no fim do AD."""
     return os.path.join(tempfile.gettempdir(), "vsl_montar", re.sub(r"[^\w-]", "_", os.path.basename(B.rstrip("/"))), nome)
+def hook_tmp(B, p, n):
+    """hook<n>.mp4 do AD<n>_<p>: modo antigo (_tmp_montar_AD) ou por segmentos (_tmp_hook_AD)."""
+    cands = [os.path.join(tmp_montar(B, f"_tmp_{x}_AD{n}_{p}"), f"hook{n}.mp4") for x in ("hookmp4", "montar", "hook")]
+    return next((c for c in cands if os.path.exists(c)), cands[0])
 def dur_corte(p): return sum(round(e * FPS) - round(s * FPS) for s, e in json.load(open(p))) / FPS
+_MEMO = {}
+def memo_arq(nome, p, *extra):
+    """Chave do cache do processo para um arquivo: muda se o arquivo muda (tamanho ou data)."""
+    st = os.stat(p); return (nome, os.path.abspath(p), st.st_size, st.st_mtime_ns) + extra
 def duracao(p):
-    o = subprocess.run([FF, "-i", p], capture_output=True, text=True).stderr
-    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", o); return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+    k = memo_arq("dur", p) if os.path.exists(p) else None   # sem arquivo: o erro de sempre, sem cache
+    if k is None or k not in _MEMO:
+        o = subprocess.run([FF, "-i", p], capture_output=True, text=True).stderr
+        m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", o); _MEMO[k] = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+    return _MEMO[k]
 

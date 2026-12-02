@@ -42,7 +42,7 @@ Camadas (a ordem da lista = ordem de pintura; a de baixo primeiro):
   {"tipo": "imagem", "src", "t0", "t1", "caixa"}
   {"tipo": "texto", "estilo": "caixa"|"legenda"|"check", "texto" (quebra pelo pilula) ou "linhas": [...], "tam", "y"
    (topo, px da tela base 1080 de largura), "area": "plataforma" | [x0, y0, x1, y1] (px da tela base),
-   "fonte": "hd"|"leg", "destaque": [{"linha": 3, "cor": "#FFD400"}], "icone": "2705", "t0", "t1"}
+   "fonte": "hd"|"leg", "x" (centro do bloco, px base; padrão centrado), "destaque": [{"linha": 3, "cor": "#FFD400"}], "icone": "2705", "t0", "t1"}
      Desenho só pelo pilula.py (manual do montador, seção 4): o PNG sai na tela base (1080 x proporção) e escala na tela.
 Medidas de cada render (s, RAM de pico): <auto>/hf_render.jsonl.
 """
@@ -195,6 +195,10 @@ def png_texto(c, tela, dst):
             ic = Image.open(os.path.join(EMOJI, f"{c.get('icone', '2705')}.png")).convert("RGBA").resize((lado, lado), Image.LANCZOS)
             img.alpha_composite(ic, (round(l1[0] + dx - lado - gap), bb[1] + (lh - lado) // 2 + 2))
         else: img = tx
+    if c.get("x") is not None:        # 26/11/2026 (4453): "x" = centro do bloco em px da tela base; sem a chave o bloco fica centrado
+        bb0 = img.getbbox()
+        if bb0:
+            sh = Image.new("RGBA", img.size, (0, 0, 0, 0)); sh.alpha_composite(img.crop(bb0), (round(c["x"] - (bb0[2] - bb0[0]) / 2), bb0[1])); img = sh
     img.save(dst, compress_level=1)
     bb = img.getbbox() or (0, 0, 0, 0)
     return [round(v * tela[0] / 1080) for v in bb]
@@ -204,7 +208,7 @@ def png_texto(c, tela, dst):
 class Comp:
     def __init__(self, job, proj, tela, fps, dur):
         self.job, self.proj, self.tela, self.fps, self.dur = job, proj, tela, fps, dur
-        self.el, self.js, self.trava, self.textos, self.bg = [], [], [], [], False; self.z = 1; self.n = 0
+        self.el, self.js, self.trava, self.textos, self.bg = [], [], [], [], False; self.z = 1; self.n = 0; self.vsrc = []
 
     def q(self, t): return round(t * self.fps) / self.fps                     # tempo no quadro
 
@@ -212,7 +216,7 @@ class Comp:
 
     def video(self, src, t0, d, de=0.0, caixa=None, vel=1.0, extra="", cls="clip", z=None, larg=None):
         W, H = self.tela; x, y, w, h = caixa or (0, 0, W, H); i = self.novo_id("v")
-        a = asset(self.job, src, self.proj, self.fps, larg or w)
+        a = asset(self.job, src, self.proj, self.fps, larg or w); self.vsrc.append((i, cls, src))
         rate = f' data-playback-rate="{vel:.5f}"' if abs(vel - 1) > 1e-6 else ""
         self.el.append(f'<video id="{i}" class="{cls}" src="{a}" muted playsinline data-start="{t0:.4f}" data-duration="{d + SOBRA:.4f}" '
                        f'data-media-start="{de:.4f}"{rate} style="position:absolute;left:{x}px;top:{y}px;width:{w}px;height:{h}px;'
@@ -528,6 +532,13 @@ def preparar(job, spec, p, fmt, saida_log=True):
     open(os.path.join(proj, "index.html"), "w", encoding="utf-8").write(C.html(aud))
     if C.bg:   # fundo desfocado: blur pela media-treatment (o HyperFrames não aceita blur por CSS)
         hf("media-treatment", "--project", proj, "--selector", "video.bg", "--grading", json.dumps({"effects": {"blur": 0.85}}), "--apply", "--json")
+    cor = spec.get("cor")   # 26/11/2026 (4453): look único. Sem a chave "cor" na spec nada muda.
+    if cor:
+        selc = cor.get("selector", "video.clip")
+        hf("media-treatment", "--project", proj, "--selector", selc, "--grading", json.dumps(cor["grading"]), "--apply", "--json")
+        for vid, cls, src in C.vsrc:
+            if cls == "clip" and any(x in os.path.basename(src) for x in cor.get("exceto", [])):
+                hf("media-treatment", "--project", proj, "--selector", "#" + vid, "--clear", "--json")
     json.dump({"textos": C.textos, "planos": C.trava}, open(os.path.join(proj, "linha.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     d = espelha_no_drive(job, proj, p, fmt)
     if d and saida_log: print("   studio (Drive):", d)
@@ -639,6 +650,8 @@ def render(job, spec, p, fmt, final):
     if "de" in F:                                                  # derivado: recorte do formato-base já renderizado
         base = destino(job, spec, p, por_marca(spec["formatos"][F["de"]], p, list(spec.get("marcas", {}))).get("sufixo", ""))
         if not os.path.exists(base): raise SystemExit(f"hf_molde: renderize o {F['de']} antes do {fmt}")
+        if not previa and os.path.exists(base + ".PREVIA.txt"):   # final recortado de prévia NVENC (auditoria 02/12/2026)
+            raise SystemExit(f"hf_molde: o {F['de']} no export é prévia; renderize o {F['de']} final antes do {fmt} final")
         x, y, w, h = F["corte"]; out = os.path.join(TMP, f"_{p}_{fmt}.mp4")
         enc = ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", 21, "-b:v", 0] if previa else ["-c:v", "libx264", "-crf", 18, "-preset", "medium"]
         run(["ffmpeg", "-v", "error", "-y", "-i", base, "-vf", f"crop={w}:{h}:{x}:{y},setsar=1", "-r", spec.get("fps", 30)] + enc +

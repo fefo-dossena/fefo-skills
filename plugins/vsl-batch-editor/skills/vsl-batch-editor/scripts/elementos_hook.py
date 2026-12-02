@@ -201,8 +201,9 @@ def barra_tempo(cfg, evs, total, pasta):
     if qf < fr(total): ls.append((png(None), (fr(total) - qf) / FPS))
     lista = f"{pasta}/barra.txt"
     with open(lista, "w") as o:
-        for p, d in ls: o.write(f"file '{p}'\nduration {d:.6f}\n")
-        o.write(f"file '{ls[-1][0]}'\n")
+        # option framerate: timebase 1/FPS no concat (o image2 usa 1/25 e o pop de 1 quadro caía na grade de 40 ms; 26/11/2026)
+        for p, d in ls: o.write(f"file '{p}'\nduration {d:.6f}\noption framerate {FPS}\n")
+        o.write(f"file '{ls[-1][0]}'\noption framerate {FPS}\n")
     return lista, _px(cfg.get("y", 110)) - hb          # o PNG tem margem de hb em cima (espaço do pop)
 
 # ---------------------------------------------------------------- tela dividida

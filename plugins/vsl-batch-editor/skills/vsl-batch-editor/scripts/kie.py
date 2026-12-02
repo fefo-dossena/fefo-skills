@@ -22,7 +22,8 @@ Uso (--teste em qualquer geração mostra o pedido sem subir arquivo e sem gasta
         # Nano Banana Pro (até 8 --ref). Avatar a partir de quadro real de UGC: ver modulos/03_personagens.md.
   python3 kie.py omni PROMPT.txt IMAGEM SAIDA.mp4 --dur 8 [--res 720p]
         # Gemini Omni com som. --dur só 4, 6, 8 ou 10. Liberado junto do Kling em 02/11/2026; custo ainda não medido.
-  python3 kie.py omnihuman IMAGEM.png AUDIO.mp3 SAIDA.mp4 [--prompt P.txt] [--res 720p] [--marca-dagua]
+  python3 kie.py omnihuman IMAGEM.png AUDIO.mp3 SAIDA.mp4 [--prompt P.txt] [--res 720p] [--marca-dagua] [--audio-livre "motivo"]
+        # TS (VO única, 30/11/2026): AUDIO só unidade de mestre do `elevenlabs.py vo`; fora disso --audio-livre (log)
         # OmniHuman 2.0 (ByteDance, `omnihuman-2-0`; docs.kie.ai/market/omnihuman-2-0, 17/11/2026): a pessoa da imagem
         # fala o áudio (lip-sync). Sai em 720p, com a duração do áudio. 14 cr/s (30 s = 420 cr). Áudio MP3/WAV de 4 a
         # 300 s e até 15 MB; imagem até 30 MB, lados 300-6000 px, proporção 0,4-2,5. Prompt opcional (até 300 caracteres;
@@ -328,7 +329,9 @@ def cria(modelo, entrada, saida):
     print(f'taskId {task}', flush=True)               # primeiro o id na tela (log), depois o arquivo
     try:
         with open(saida + '.task.json', 'w') as f:
-            json.dump({'taskId': task, 'cliente': CONTA, 'model': modelo, 'input': entrada}, f, ensure_ascii=False, indent=1)
+            # refs_locais (27/11/2026): o kino.py confere se a imagem inicial saiu do rascunho do Blender
+            json.dump({'taskId': task, 'cliente': CONTA, 'model': modelo, 'input': entrada,
+                       'refs_locais': [os.path.abspath(r) for r in _opcoes(sys.argv[1:], '--ref')]}, f, ensure_ascii=False, indent=1)
     except OSError as ex:
         print(f'AVISO: taskId {task} pago, mas {saida}.task.json não gravou ({ex}). Guarde este id.', file=sys.stderr, flush=True)
     return task
@@ -531,8 +534,11 @@ def _excecao(cmd, saidas):
 def _tarefa_velha(saida, args):
     """SAIDA.task.json que não é a retomada deste pedido (BATCH#4607, 17/11/2026: um suno novo para trilha.mp3 virou
     espera da trilha antiga, sem aviso). Devolve o motivo, ou None quando é retomada legítima."""
-    try:
-        t = json.load(open(saida + '.task.json', encoding='utf-8'))
+    try:   # o cria() grava na codificação padrão (cp1252 no PC); utf-8 primeiro para os arquivos do Mac
+        try:
+            t = json.load(open(saida + '.task.json', encoding='utf-8'))
+        except UnicodeDecodeError:
+            t = json.load(open(saida + '.task.json'))
     except (OSError, ValueError):
         return None
     if os.path.exists(saida):
@@ -738,6 +744,22 @@ def main():
     if a[0] in (FICHA['kie'].get('proibidos') or {}) and not _excecao(a[0], [a[POS_SAIDA[a[0]]+1]] if len(a) > POS_SAIDA.get(a[0], 99)+1 else []):
         sys.exit(f'RECUSADO: {a[0]} não roda em {FICHA["nome"]}: {FICHA["kie"]["proibidos"][a[0]]}')
     _aviso_fora_do_lote(a[0])
+    # Avulso com SAIDA.task.json: a mesma retomada do lote (auditoria 02/12/2026: repetir o comando depois de
+    # timeout ou queda de rede pagava de novo e apagava o taskId já pago).
+    i = POS_SAIDA.get(a[0], -9) + 1
+    if a[0] != 'espera' and 0 < i < len(a) and not TESTE and os.path.exists(a[i] + '.task.json'):
+        saida = a[i]
+        _confere_tarefa(saida)
+        velha = _tarefa_velha(saida, a[1:])
+        if velha and not FORCAR:
+            sys.exit(f'RECUSADO: {velha}. Use um nome de saída novo ou --forcar (cobra de novo).')
+        if velha:
+            os.replace(saida + '.task.json', saida + f'.task.{time.strftime("%Y%m%d-%H%M%S")}.json')
+            print(f'--forcar: {velha}; a tarefa velha foi guardada e o pedido sai novo (cobra)', flush=True)
+        else:
+            task = json.load(open(saida + '.task.json')).get('taskId')
+            print(f'retomada: {os.path.basename(saida)} já tem a tarefa {task}; só espera e baixa (0 cr)', flush=True)
+            return espera(task, saida)
     motivo = _trava_ref(a[0], a[1:], caminhos)
     if motivo:
         sys.exit(f'RECUSADO: {motivo}')
@@ -789,6 +811,10 @@ def main():
                 sys.exit(f'omnihuman: não achei {arq}')
             if os.path.getsize(arq) > lim * 1024 * 1024:
                 sys.exit(f'RECUSADO: {os.path.basename(arq)} passa de {lim} MB (limite do OmniHuman 2.0).')
+        if FICHA.get('elevenlabs'):   # VO única (Fefo, 30/11/2026): só unidade de mestre do `elevenlabs.py vo`
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import vo_mestre
+            vo_mestre.trava([audio], _opcao(a, '--audio-livre'), 'omnihuman')
         dur = _dur_audio(audio)
         if dur is not None and not 4 <= dur <= 300:
             sys.exit(f'RECUSADO: áudio de {dur:.1f} s; o OmniHuman 2.0 aceita de 4 a 300 s.')

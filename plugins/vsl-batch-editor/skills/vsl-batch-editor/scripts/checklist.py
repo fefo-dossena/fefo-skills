@@ -235,10 +235,39 @@ def _cuda_ok():
 def _modelo():
     global _MODELO
     from faster_whisper import WhisperModel
-    if _MODELO is None:
-        _MODELO = (WhisperModel("medium", device="cuda", compute_type="float16") if _cuda_ok()
+    if _MODELO is None:   # GPU cheia (4 checar + NVENC) cai para a CPU em vez de virar "sem voz" (auditoria 02/12/2026)
+        _MODELO = (_cuda_dlls().whisper("medium") if _cuda_ok()
                    else WhisperModel("medium", device="cpu", compute_type="int8", cpu_threads=8))
     return _MODELO
+
+
+def _cuda_dlls():
+    if NUCLEO not in sys.path: sys.path.insert(0, NUCLEO)
+    import cuda_dlls
+    return cuda_dlls
+
+
+def wav_pad(pasta, a16):
+    """a16k com 0,5 s de silêncio na frente (receita da transcrição; confirma_repeticoes/trocadas usam o mesmo wav)."""
+    import numpy as np
+    wp = os.path.join(pasta, "a16k_pad.wav")
+    with wave.open(wp, "wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(16000)
+        f.writeframes((np.concatenate([np.zeros(8000, np.float32), a16]) * 32767).clip(-32768, 32767).astype(np.int16).tobytes())
+    return wp
+
+
+def palavras_video(video, idi, pasta, a16=None):
+    """Receita única da transcrição, para checklist, qc e voz_unica (auditoria 02/12/2026): 0,5 s de silêncio antes
+    (4029 "I gave"), vocabulário do job ("Leydig") e tapa-buraco. Do cache só vale o que saiu desta receita."""
+    import transcricao_cache as tc
+    w = tc.ler(video, idi, receita=tc.RECEITA)
+    if w: return w
+    if a16 is None: a16 = audio16k(video, os.path.join(pasta, "a16k.wav"))
+    wp = wav_pad(pasta, a16)
+    w = [(x, max(0.0, a - 0.5), max(0.0, b - 0.5), p) for x, a, b, p in transcrever(wp, idi, tc.vocabulario(video))]
+    tc.gravar(video, w, idi, "checklist", receita=tc.RECEITA)
+    return w
 
 
 def confirma_repeticoes(wav, occ, idioma="en", hotwords=None, janela=5.0, pad=0.5):
@@ -318,6 +347,66 @@ def confirma_trocadas(wav, occ, idioma="en", janela=5.0, pad=0.5, por_palavra=0.
         else:
             o["msg"] += f" (confirmada no {modelo} na janela: \"{' '.join(ouv)[:80]}\")"
     return n
+
+
+def aceita_ouvidas(B, P, occ):
+    """Troca que o Whisper insiste em ouvir errado, mas que o Fefo ouviu certa (M1WK3B8 V6, 25/11/2026: sotaque chinês forte,
+    "dense" sai "damp" no mix; Fefo: "Soa dense, Central ajusta"). Lista no job.json/batch.json:
+      "trocas_ouvidas": [{"roteiro": "dense", "ouvido": "damp", "quem": "Fefo", "data": "2026-11-25",
+                          "t": 167.0, "tol": 3.0, "video": "Hook1"}]
+    Casa só a ocorrência "trocada"/"faltando" em erro cujo roteiro E ouvido batem palavra por palavra (sem "ouvido" = só
+    "faltando"). "t"/"tol" e "video" (trecho do nome do arquivo) são opcionais: o corpo cai em tempos diferentes em cada hook.
+    A ocorrência vira aviso com quem e quando confirmou. Sem "quem" a entrada não vale. Devolve quantas viraram aviso."""
+    try:
+        lista = json.load(open(os.path.join(B, P["config"]), encoding="utf-8-sig")).get("trocas_ouvidas") or []
+    except (OSError, ValueError, AttributeError, KeyError):
+        return 0
+    n = 0
+    for o in occ:
+        if o.get("regra") not in ("trocada", "faltando") or o.get("nivel") != "erro": continue
+        for c in lista:
+            if not isinstance(c, dict) or not c.get("quem") or not c.get("roteiro"): continue
+            if palavras(c["roteiro"]) != list(o.get("esperado") or []): continue
+            if "ouvido" in c:
+                if o.get("regra") != "trocada" or palavras(c["ouvido"]) != [x for w in o.get("ouvido", []) for x in palavras(w)]: continue
+            elif o.get("regra") != "faltando": continue
+            if c.get("t") is not None and abs(float(c["t"]) - o["t"]) > float(c.get("tol", 3.0)): continue
+            if c.get("video") and c["video"].lower() not in os.path.basename(VIDEO_ATUAL).lower(): continue
+            o["nivel"] = "aviso"; n += 1
+            o["msg"] += f" (confirmada de ouvido por {c['quem']}{' em ' + str(c['data']) if c.get('data') else ''}: trocas_ouvidas)"
+            break
+    return n
+
+
+VIDEO_ATUAL = ""
+
+
+def aceita_excecoes(B, P, n, occ):
+    """Ocorrência que o Fefo aceitou neste job, uma a uma (BATCH#4456, 25/11/2026: pausas que vêm do áudio do ref usado por
+    decisão dele; "plano borrado" no desenho a traço fino em quadro branco; Fefo: "Sim, esse caminho"). No batch.json/job.json:
+      "aceitar": [{"item": 3, "regra": "pausa", "t": 20.0, "tol": 0.3, "video": "AD1", "quem": "Fefo", "data": "2026-11-25",
+                   "frase": "Sim, esse caminho", "motivo": "pausa do áudio do ref"},
+                  {"item": 5, "regra": "borrado", "t": 60.87, "video": "AD1", "quem": "Fefo", "frase": "...", "motivo": "DES C033"}]
+    Casa só ocorrência em erro do mesmo item e regra, com início a até "tol" s de "t" (padrão 0,3) e, se houver "video", com
+    esse trecho no nome do arquivo. Sem "quem", "frase", "t" ou "regra" a entrada não vale. O item 6 (notas) não aceita
+    exceção. Não é dispensa do item inteiro: cada ocorrência aceita fica como aviso, com quem aceitou."""
+    if n == 6: return 0
+    try:
+        lista = json.load(open(os.path.join(B, P["config"]), encoding="utf-8-sig")).get("aceitar") or []
+    except (OSError, ValueError, AttributeError, KeyError):
+        return 0
+    nome = os.path.basename(VIDEO_ATUAL).lower(); k = 0
+    for o in occ:
+        if o.get("nivel") != "erro": continue
+        for c in lista:
+            if not isinstance(c, dict) or not (c.get("quem") and c.get("frase") and c.get("regra") and c.get("t") is not None): continue
+            if int(c.get("item", -1)) != n or c["regra"] != o.get("regra"): continue
+            if abs(float(c["t"]) - float(o.get("t", -99))) > float(c.get("tol", 0.3)): continue
+            if c.get("video") and str(c["video"]).lower() not in nome: continue
+            o["nivel"] = "aviso"; k += 1
+            o["msg"] += f" (aceito por {c['quem']}{' em ' + str(c['data']) if c.get('data') else ''}: \"{c['frase']}\"" + (f"; {c['motivo']}" if c.get("motivo") else "") + ")"
+            break
+    return k
 
 
 def transcrever(wav, idioma="en", hotwords=None):
@@ -573,7 +662,7 @@ def item_vo(words, roteiro, marca, cfg, dur, pausas=None, exata=False, apoio=Non
                 forte = pmin >= c["prob_min"] and not all(x in FRACAS for x in e)
                 occ.append({"t": round(t, 2), "msg": f"palavra trocada: roteiro \"{' '.join(e)}\", ouvido \"{' '.join(w[0] for w in o)}\"",
                             "nivel": "erro" if forte else "aviso", "regra": "trocada", "esperado": list(e),
-                            "t_fim": round(o[-1][2], 2)})
+                            "ouvido": [w[0] for w in o], "t_fim": round(o[-1][2], 2)})
             elif op == "delete":
                 fortes = [x for x in e if x not in FRACAS]
                 fim = i2 == len(esp)
@@ -587,6 +676,12 @@ def item_vo(words, roteiro, marca, cfg, dur, pausas=None, exata=False, apoio=Non
                                                       if longo else f"a mais no áudio: \"{' '.join(w[0] for w in o)}\""),
                             "nivel": "erro" if len(fortes) >= 2 and not longo else "aviso", "regra": "a_mais"})
         resumo_rot = f"{len(ouv)} palavras ouvidas contra {len(esp)} do roteiro"
+    # ponta final do hook na emenda hook→hold (M2WK3B2 V8 H3: "something" virou "some" no corte e passou; Fefo 30/11/2026)
+    if emenda is not None and 0 < nh <= len(ouv):
+        u = ouv[nh - 1]
+        if u[2] >= emenda - 0.04 and u[1] < emenda:
+            occ.append({"t": round(u[1], 2), "msg": f"última palavra do hook (\"{u[0]}\") encosta na emenda hook→hold em "
+                        f"{mmss(emenda)}: corte na palavra? Ouça a ponta", "nivel": "aviso", "regra": "fim_hook"})
     # fim cortado no áudio: última palavra colada no fim do arquivo
     if ouv and dur - ouv[-1][2] < 0.04:
         occ.append({"t": round(ouv[-1][1], 2), "msg": f"última palavra (\"{ouv[-1][0]}\") encosta no fim do arquivo: corte?", "nivel": "aviso", "regra": "fim"})
@@ -690,10 +785,22 @@ def e_legenda(linha, t, words, pilula=None):
     return len(ws[0]) >= 4 and achadas == 1 and bool(pilula and pilula())
 
 
-def vocab_cena(B, P):
-    """Palavras que a própria cena mostra (rótulo, frasco, objeto), tiradas do plano: texto delas na imagem não é camada."""
+def vocab_cena(B, P, cfg=None):
+    """Palavras que a própria cena mostra (rótulo, frasco, objeto), tiradas do plano: texto delas na imagem não é camada.
+    27/11/2026 (Fefo: falso positivo do rótulo, 4453 S113 "EYE FORMULA"): "rotulos" também no job.json/batch.json e no
+    bloco "checklist" da ficha do cliente (vale para todo job do produto). Job sem plano.json (TS) passa a ler esses dois."""
     try: pl = json.load(open(os.path.join(B, P["auto"], "plano.json"), encoding="utf-8"))
-    except (OSError, ValueError): return set()
+    except (OSError, ValueError): pl = {}
+    extra = []
+    try: extra.append(json.load(open(os.path.join(B, P["config"]), encoding="utf-8-sig")).get("rotulos"))
+    except (OSError, ValueError, AttributeError, KeyError, TypeError): pass
+    if cfg: extra.append(cfg.get("rotulos"))
+    rots = []
+    for r in [pl.get("rotulos")] + extra:
+        if isinstance(r, dict): rots += list(r.values())
+        elif isinstance(r, list): rots += r
+        elif isinstance(r, str): rots.append(r)
+    pl = dict(pl, rotulos=rots)
     v = set()
     for c in pl.get("cenas", []) or []:
         for k in ("nome", "busca", "mostra", "visual"):
@@ -1191,35 +1298,134 @@ def item_imagem(mov, cfg, fps, dur, faixas_t=None):
 
 
 # ---------------------------------------------------------------- item 6: notas da revisão
+# Travas novas do item 6 (Fefo, 27/11/2026, depois do desligamento da EV: 77 notas, 12 repetidas, 8 não aplicadas;
+# "bota trava"). (a) nota "mantida"/"kept as is" = vermelho, salvo com `ok Fefo: "<frase>"` na linha (a nota vira aviso);
+# (b) nota ambígua marcada [?] = vermelho até o Fefo responder; (c) rodada V3+ reconfere as notas de TODAS as
+# versões anteriores: seção "## Reconferidas" com uma linha [x] + prova por nota antiga do mesmo AD.
+MANTIDA = re.compile(r"mantid|mantive|mantemos|kept( the| it| as)|as is\b|left as|unchanged|sem mudan|n[aã]o mud|"
+                     r"n[aã]o (foi )?(aplicad|feit)|ignorad|not (applied|changed|done)", re.I)
+OK_FEFO = re.compile(r"ok\s+fefo:\s*\"[^\"]{6,}\"", re.I)
+
+
+def _linhas_notas(arq):
+    """[(reconferida: bool, marca, texto)] das linhas "- [ ]/[x]/[?] ..." do arquivo; reconferida = abaixo de um
+    título "Reconferid..." (até o próximo título)."""
+    out = []; rec = False
+    for ln in open(arq, encoding="utf-8"):
+        if re.match(r"\s*#+\s", ln): rec = bool(re.search(r"reconferid", ln, re.I)); continue
+        mm = re.match(r"\s*[-*]\s*\[( |x|X|\?)\]\s*(.+)", ln)
+        if mm: out.append((rec, mm[1].lower(), mm[2].strip()))
+    return out
+
+
+def _do_ad(txt, ad):
+    nad = re.search(r"\b(?:AD|Hook|H)\s*(\d+)\b", txt, re.I)
+    return not (ad and nad and nad[1] != ad[1] and not re.search(r"todos|all ads|hold", txt, re.I))
+
+
+def _tem_prova(B, txt):
+    pv = re.search(r"prova:\s*`?([^`·|]+?)`?\s*(?:$|·|\|)", txt)
+    cam = pv[1].strip() if pv else ""
+    return bool(cam) and (os.path.exists(cam) or os.path.exists(os.path.join(B, cam)))
+
+
+# Trava da 1ª entrega (Fefo, 27/11/2026: "Só a trava", depois do aviso da TS: KPI de no máximo 2 revisões por ad e
+# "before you submit an initial cut, double-check it against the brief, the script and the feedback from past rounds").
+# A 1ª versão que o cliente vê (V1, ou a V<k> de "primeira_entrega") só fica verde com <roteiro>/conferencia_1a_entrega.md,
+# uma linha "- [x] <chave>: <o que foi conferido e como>" (12+ caracteres) para cada chave abaixo.
+CONF_1A = {"brief": r"brief", "script": r"script|roteiro|copy", "ref": r"\bref\b|inspo|refer[eê]ncia|example ad",
+           "notas_anteriores": r"notas?_?anteriores|preferencias|feedback|rounds? passad|past rounds"}
+
+
+def conferencia_1a(B, P):
+    """(ok, resumo, ocorrências) da conferência da 1ª entrega."""
+    cands = [os.path.join(B, d, "conferencia_1a_entrega.md") for d in (P["roteiro"], "00_briefing", "00_roteiro")]
+    arq = next((x for x in cands if os.path.exists(x)), None)
+    modelo = ("crie " + f"{P['roteiro']}/conferencia_1a_entrega.md com 4 linhas: - [x] brief: ... · - [x] script: ... · "
+              "- [x] ref: ... · - [x] notas_anteriores: (preferencias_dan.md + notas do mesmo cliente) ...")
+    if not arq:
+        return False, "1ª entrega sem conferência (brief, script, ref, notas anteriores)", \
+            [{"t": 0, "msg": "falta a conferência da 1ª entrega: " + modelo, "nivel": "erro", "regra": "conferencia_1a"}]
+    feitas = set()
+    for ln in open(arq, encoding="utf-8"):
+        mm = re.match(r"\s*[-*]\s*\[(x|X)\]\s*([^:]{2,40}):\s*(.{12,})", ln)
+        if not mm: continue
+        for chave, rx in CONF_1A.items():
+            if re.search(rx, mm[2], re.I): feitas.add(chave)
+    faltam = [c for c in CONF_1A if c not in feitas]
+    if faltam:
+        return False, f"conferência da 1ª entrega incompleta: falta {', '.join(faltam)}", \
+            [{"t": 0, "msg": f"{os.path.relpath(arq, B)} sem [x] para: {', '.join(faltam)} ({modelo})", "nivel": "erro", "regra": "conferencia_1a"}]
+    return True, "1ª entrega conferida contra brief, script, ref e notas anteriores", []
+
+
+# Trava do evento de comentários (Fefo, 27/11/2026: "quando vier ajuste, um dos eventos tem que obrigatoriamente mostrar o
+# que tem de comentários no vídeo do Frame.io e mandar o link dele"). Rodada V2+ com revisao_V<k>.md só fica verde com um
+# evento no feed do painel (<auto>/eventos/*.json) com "revisao": "V<k>", link http(s) do Frame.io e ao menos um comentário.
+def evento_frameio(B, P, k):
+    for j in glob.glob(os.path.join(glob.escape(os.path.join(B, P["auto"])), "eventos", "*.json")):
+        try: ev = json.load(open(j, encoding="utf-8"))
+        except (OSError, ValueError): continue
+        f = ev.get("frameio") or {}
+        if ev.get("revisao") == f"V{k}" and re.match(r"https?://", f.get("link") or "") and f.get("comentarios"):
+            return os.path.basename(j)[:-5]
+    return None
+
+
 def item_notas(B, P, versao, video):
     m = re.match(r"V(\d+)", versao or "")
     k = int(m[1]) if m else 1
-    if k <= 1: return True, "V1: sem notas de revisão", []
+    if k <= 1: return conferencia_1a(B, P)
     nome = os.path.basename(video); ad = re.search(r"(?:AD|Hook)\s*_?(\d+)", nome, re.I)
-    cands = [os.path.join(B, d, f"revisao_V{k}.md") for d in (P["roteiro"], "00_briefing", "00_roteiro")]
-    arq = next((x for x in cands if os.path.exists(x)), None)
+    pastas = (P["roteiro"], "00_briefing", "00_roteiro")
+    acha = lambda j: next((x for x in (os.path.join(B, d, f"revisao_V{j}.md") for d in pastas) if os.path.exists(x)), None)
+    arq = acha(k)
     if not arq:
         kp, frase = primeira_entrega(B, P)      # V2+ interna: o cliente ainda não viu nenhuma versão (Naturva LFS, 22/11/2026)
         if kp and k <= kp:
-            return True, f"V{k}: primeira entrega ao cliente ({P['config']}: primeira_entrega V{kp}, Fefo: \"{frase[:90]}\"); sem notas de revisão do cliente", []
-        return False, f"sem lista de notas ({P['roteiro']}/revisao_V{k}.md, 10_revisao.md passo 1b)", \
-            [{"t": 0, "msg": f"falta {P['roteiro']}/revisao_V{k}.md (gere com frameio.py comentarios ... --revisao)", "nivel": "erro", "regra": "sem_lista"}]
-    occ = []; tot = 0
-    for ln in open(arq, encoding="utf-8"):
-        mm = re.match(r"\s*[-*]\s*\[( |x|X)\]\s*(.+)", ln)
-        if not mm: continue
-        txt = mm[2].strip(); nad = re.search(r"\b(?:AD|Hook|H)\s*(\d+)\b", txt, re.I)
-        if ad and nad and nad[1] != ad[1] and not re.search(r"todos|all ads|hold", txt, re.I): continue
+            ok1, res1, occ1 = conferencia_1a(B, P)
+            return ok1, f"V{k}: primeira entrega ao cliente ({P['config']}: primeira_entrega V{kp}, Fefo: \"{frase[:90]}\"); " + res1, occ1
+        return False, f"sem lista de notas ({P['roteiro']}/revisao_V{k}.md, 10_revisao.md passo 1b)",             [{"t": 0, "msg": f"falta {P['roteiro']}/revisao_V{k}.md (gere com frameio.py comentarios ... --revisao)", "nivel": "erro", "regra": "sem_lista"}]
+    occ = []; tot = 0; rec_ok = 0
+    if not evento_frameio(B, P, k):
+        occ.append({"t": 0, "msg": f"falta o evento V{k} com os comentários do Frame.io e o link no painel: scripts/evento.py publicar "
+                    f"<job> --tipo info --titulo \"Ajuste V{k}: comentários do Frame.io\" --revisao V{k} --frameio <link> "
+                    f"--comentarios-de {os.path.relpath(arq, B)}", "nivel": "erro", "regra": "evento_frameio"})
+    for rec, marca, txt in _linhas_notas(arq):
+        if not _do_ad(txt, ad): continue
+        if rec:
+            if marca == "x" and _tem_prova(B, txt): rec_ok += 1
+            else: occ.append({"t": 0, "msg": f"nota antiga não reconferida com prova: {txt[:100]}", "nivel": "erro", "regra": "reconferir"})
+            continue
         tot += 1
-        if mm[1] == " ":
+        if marca == "?":
+            occ.append({"t": 0, "msg": f"nota ambígua [?] esperando resposta do Fefo: {txt[:100]}", "nivel": "erro", "regra": "pergunta"}); continue
+        if marca == " ":
             occ.append({"t": 0, "msg": f"nota aberta: {txt[:120]}", "nivel": "erro", "regra": "aberta"}); continue
-        pv = re.search(r"prova:\s*`?([^`·|]+?)`?\s*(?:$|·|\|)", txt)
-        cam = pv[1].strip() if pv else ""
-        if not cam or not (os.path.exists(cam) or os.path.exists(os.path.join(B, cam))):
+        nosso = re.sub(r"\"[^\"]*\"|“[^”]*”", "", OK_FEFO.sub("", txt))   # só a nossa parte: a nota do cliente vem entre aspas
+        mudei = re.search(r"mudei:\s*([^·]*)", nosso)
+        if not mudei or len(mudei[1].strip()) < 8:
+            occ.append({"t": 0, "msg": f"nota sem \"mudei:\" dizendo o que mudou: {txt[:100]}", "nivel": "erro", "regra": "sem_mudei"}); continue
+        if MANTIDA.search(nosso):
+            if OK_FEFO.search(txt):
+                occ.append({"t": 0, "msg": f"nota mantida com ok do Fefo (o cliente vai ler como ignorada): {txt[:90]}", "nivel": "aviso", "regra": "mantida_ok"})
+            else:
+                occ.append({"t": 0, "msg": f"nota MANTIDA sem ok do Fefo (toda nota é feita): {txt[:100]}", "nivel": "erro", "regra": "mantida"}); continue
+        if not _tem_prova(B, txt):
             occ.append({"t": 0, "msg": f"nota marcada sem prova (quadro da versão nova): {txt[:100]}", "nivel": "erro", "regra": "sem_prova"})
     if tot == 0:
         return False, f"{os.path.relpath(arq, B)} sem nenhuma nota", [{"t": 0, "msg": "lista de notas vazia", "nivel": "erro", "regra": "vazia"}]
-    return (not occ), f"{tot} nota(s) em {os.path.relpath(arq, B)}" + (f"; {len(occ)} sem [x] ou sem prova" if occ else "; todas feitas com prova"), occ
+    # (c) notas das versões anteriores do cliente (V2..V{k-1}), só as que têm arquivo
+    antigas = 0
+    for j in range(2, k):
+        aj = acha(j)
+        if aj: antigas += sum(1 for rec, _, t in _linhas_notas(aj) if not rec and _do_ad(t, ad))
+    if antigas and rec_ok < antigas:
+        occ.append({"t": 0, "msg": f"rodada V{k}: {antigas} nota(s) das versões anteriores, só {rec_ok} reconferida(s) com prova "
+                    "(seção \"## Reconferidas\" no revisao_V%d.md)" % k, "nivel": "erro", "regra": "reconferir"})
+    erros = [o for o in occ if o["nivel"] == "erro"]
+    res = f"{tot} nota(s) em {os.path.relpath(arq, B)}" + (f", {rec_ok}/{antigas} antigas reconferidas" if antigas else "")
+    return (not erros), res + (f"; {len(erros)} com problema" if erros else "; todas feitas com prova"), occ
 
 
 # ---------------------------------------------------------------- montar: arquivos com a medida exata
@@ -1299,28 +1505,25 @@ def primeira_entrega(B, P):
 def rodar_video(B, ficha, cfg, video, versao, itens, tmp, debug=False):
     P = pastas_de(ficha); dur = duracao(video); dg = digital(video)
     res = {"caminho": os.path.abspath(video), "digital": dg, "duracao": round(dur, 2), "versao": versao, "itens": {}}
+    global VIDEO_ATUAL; VIDEO_ATUAL = video
     def poe(n, ok, resumo, occ, extra=None):
+        k = aceita_excecoes(B, P, n, occ) if occ else 0
+        if k:
+            ok = not any(o.get("nivel") == "erro" for o in occ)
+            resumo += f"; {k} aceito(s) pelo Fefo (aceitar no {P['config']})"
         res["itens"][str(n)] = {"nome": ITENS[n], "ok": bool(ok), "resumo": resumo, "ocorrencias": occ, **({"extra": extra} if extra and debug else {})}
     d = os.path.join(tmp, re.sub(r"[^A-Za-z0-9]+", "_", os.path.basename(video))[:60]); os.makedirs(d, exist_ok=True)
     words = []; a16 = None; faixas_t = None
     precisa_fala = any(n in itens for n in (1, 2, 3, 4))
     if precisa_fala:
         wav = os.path.join(d, "a16k.wav"); a16 = audio16k(video, wav)
-        import numpy as np
-        wp = os.path.join(d, "a16k_pad.wav")          # 0,5 s de silêncio antes: o Whisper perdia palavra no quadro 0 (4029 "I gave")
-        with wave.open(wp, "wb") as w:
-            w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
-            w.writeframes((np.concatenate([np.zeros(8000, np.float32), a16]) * 32767).clip(-32768, 32767).astype(np.int16).tobytes())
         import transcricao_cache as tc       # uma transcrição por vídeo para checklist, qc e revisor (16/11/2026)
         idi = tc.idioma(video, cfg["vo"].get("idioma", "en"))   # batch.json/job.json → plano → ficha (4611 "es", 17/11/2026)
         global IDIOMA_NUM; IDIOMA_NUM = idi                    # números por extenso no idioma da fala (18/11/2026)
-        words = tc.ler(video, idi) or []
-        if not words:
-            try:
-                words = [(w, max(0.0, a - 0.5), max(0.0, b - 0.5), p) for w, a, b, p in transcrever(wp, idi, tc.vocabulario(video))]
-                tc.gravar(video, words, idi, "checklist")
-            except Exception as e:
-                words = []; res["aviso_whisper"] = f"Whisper falhou: {e}"
+        try:
+            words = palavras_video(video, idi, d, a16)
+        except Exception as e:      # erro da máquina, não do vídeo: o checar recebe código 2, sem vermelho nos itens 1-4
+            raise RuntimeError(f"Whisper falhou: {e}")
     nv = niveis(a16, words) if precisa_fala else None
     sem_voz = False      # AD sem voz de propósito (meme + texto + trilha; BATCH#4619, 18/11/2026): "sem_voz": true no batch.json/job.json ou no plano
     for _arq in (os.path.join(B, P["config"]), os.path.join(B, P.get("auto", "08_auto"), "plano.json")):
@@ -1358,8 +1561,10 @@ def rodar_video(B, ficha, cfg, video, versao, itens, tmp, debug=False):
                     pz = [(t, round(_fora(t, d), 2)) for t, d in pz]
         except (OSError, ValueError, AttributeError, KeyError): pass
         ok3, r3, o3 = item_vo(words, rot, marca, c3, dur, pz, exata=stems, apoio=None if rot else texto_de_apoio(B, P))
+        wp = wav_pad(d, a16)      # 02/12/2026: o wav com silêncio saiu do rodar_video na onda 2 (NameError 'wp'); refeito aqui
         if (confirma_repeticoes(wp, o3, idi, tc.vocabulario(video))     # repetição só do Whisper vira aviso
-                + confirma_trocadas(wp, o3, idi)):                        # troca só do medium vira aviso (17/11/2026)
+                + confirma_trocadas(wp, o3, idi)                          # troca só do medium vira aviso (17/11/2026)
+                + aceita_ouvidas(B, P, o3)):                              # troca confirmada de ouvido pelo Fefo (25/11/2026)
             er = [o for o in o3 if o["nivel"] == "erro"]; ok3 = not er
             r3 = r3.split("; ")[0] + "; " + (f"{len(er)} problema(s)" if er else "nada errado") + (f", {len(o3) - len(er)} aviso(s)" if len(o3) > len(er) else "")
         poe(3, ok3, r3, o3, {"pausas": sorted(pz, key=lambda x: -x[1])[:8], "fonte_pausas": "stems" if stems else "mix"})
@@ -1392,7 +1597,7 @@ def rodar_video(B, ficha, cfg, video, versao, itens, tmp, debug=False):
             cfg = dict(cfg, _banner_bf=bool(re.search(r"\bBF(CM)?\b", os.path.basename(video))))   # banner BF Late/BFCM (18/11/2026)
             if norma_legenda(B, P) == "plataforma":      # legenda na zona segura de Meta e TikTok (job com a chave "norma")
                 cfg = dict(cfg, area_legenda=dict(AREA_PLATAFORMA), legenda_centro_max=min(cfg["legenda_centro_max"], 0.63))
-            ok1, r1, o1, legendas = item_texto(qs, vis, words, cfg, cam, tamanho(video), img, vocab_cena(B, P), zt)
+            ok1, r1, o1, legendas = item_texto(qs, vis, words, cfg, cam, tamanho(video), img, vocab_cena(B, P, cfg), zt)
             if cam and cam.get("fonte"): r1 += f"; legenda pelas camadas do {cam['fonte']}"
             if zt: r1 += f"; texto de tela do plano em {', '.join(f'{mmss(a)}–{mmss(b)}' for a, b in zt)}"
             if ezt: ok1, o1 = False, ezt + o1
@@ -1470,7 +1675,7 @@ def cmd_rodar(a):
             ver = a.versao and (a.versao if str(a.versao).upper().startswith("V") else f"V{a.versao}") or versao_de(B, v, P)
             try:
                 r = rodar_video(B, ficha, cfg, v, ver, itens, tmp, a.debug)
-            except subprocess.CalledProcessError as e:
+            except (subprocess.CalledProcessError, RuntimeError) as e:
                 print(f"\n{v}\n  ! erro ao rodar: {e}", file=sys.stderr); return 2
             imprime(r, B); porver.setdefault(ver, []).append(r)
     finally:
@@ -1527,6 +1732,17 @@ def cmd_entrega(a):
     if ruins:
         print(f"\nENTREGA RECUSADA: {ruins} vídeo(s) sem checklist verde. Corrija e rode `fluxo.py checar <batch>`; "
               "dispensa do Fefo não vale para o checklist da Louise.")
+    else:
+        # Senha da entrega (Fefo, 27/11/2026: "bota trava"): o hook trava_frameio.py só deixa o upload_media do FrameTS
+        # subir vídeo cujo nome esteja aqui, liberado há menos de 6 h. Sem isto, a 4453 V1 e a 4679 V2 da EV saíram
+        # pelo MCP por cima do checklist vermelho.
+        try:
+            arq = os.path.join(B, P["auto"], "ENTREGA_LIBERADA.json")
+            json.dump({"quando": datetime.datetime.now().isoformat(timespec="seconds"),
+                       "videos": [os.path.basename(v) for v in videos], "digitais": [digital(v) for v in videos]},
+                      open(arq, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+            print(f"entrega liberada: {os.path.relpath(arq, B)} (vale 6 h para o upload no Frame.io)")
+        except OSError as e: print(f"não gravei a liberação ({e}): o upload pelo Frame.io vai ser recusado")
     return 1 if ruins else 0
 
 

@@ -40,6 +40,10 @@ sozinho: empilha cada arquivo no item de mesmo nome na raiz de `BATCH_<n>/`. Por
 versões. Batch antiga, com pastas `V1/` e `V2/`: o que está solto na raiz é a versão atual e recebe a pilha. O
 padrão antigo de pastas (`--pastas`) só vale com ordem do Fefo. Depois de subir, o card volta para QC NEEDS TO REVIEW
 (também na revisão).
+**Nunca apagar versão anterior (aviso da EV no Slack, 26/11/2026):** "please do not delete V1 or any previous versions
+when uploading revisions". Na revisão não apague, não substitua e não ponha na lixeira a V1 nem nenhuma outra versão:
+a nova sempre entra no topo da pilha. Depois de subir, confira que a pilha tem todas as versões (V1…Vk). Se a V1 sumiu,
+pare e chame o Fefo; não tente refazer a pilha sozinho.
 
 ## Script: `scripts/frameio.py` (API Frame.io V4, sem limite de tamanho)
 ```

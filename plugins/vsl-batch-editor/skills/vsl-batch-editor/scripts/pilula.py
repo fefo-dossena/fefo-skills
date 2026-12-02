@@ -272,14 +272,16 @@ def gerar(eventos, header, HD, total, pasta, plano, alturas=(), tela=(W, H), fps
         k = hashlib.md5(f"{leg}|{hd}|{y}|{tela}".encode()).hexdigest()[:10]
         if k not in feitos:
             p = os.path.abspath(f"{pasta}/q_{k}.png"); quadro(leg, hd, dict(cl, y=y), ch, tela).save(p, compress_level=1); feitos[k] = p
-        ls.append((feitos[k], (b - a) / fps))
+        ls.append((feitos[k], round(b / fps, 6) - round(a / fps, 6)))   # início acumulado exato no quadro (26/11/2026)
     if not ls:                                          # sem legenda nem header: um quadro vazio
         p = os.path.abspath(f"{pasta}/q_vazio.png"); Image.new("RGBA", tuple(tela), (0, 0, 0, 0)).save(p, compress_level=1)
         ls = [(p, max(total, 1 / fps))]
     lista = f"{pasta}/pilula.txt"
     with open(lista, "w", encoding="utf-8") as o:
-        for p, d in ls: o.write(f"file '{p.replace(os.sep, '/')}'\nduration {d:.6f}\n")
-        o.write(f"file '{ls[-1][0].replace(os.sep, '/')}'\n")
+        # option framerate: o PNG entra no concat com timebase 1/fps. Sem ela o image2 usa 1/25 e o início de cada bloco
+        # caía na grade de 40 ms: a pílula aparecia e sumia até 1 quadro depois (BATCH#4680, medido em 26/11/2026)
+        for p, d in ls: o.write(f"file '{p.replace(os.sep, '/')}'\nduration {d:.6f}\noption framerate {fps}\n")   # duration logo depois do file: lado_montagem.camadas_pilula lê assim
+        o.write(f"file '{ls[-1][0].replace(os.sep, '/')}'\noption framerate {fps}\n")
     return lista
 
 def agrupar(palavras, quebra=PADRAO["quebra"] * 2, pausa=0.45, fim=None):

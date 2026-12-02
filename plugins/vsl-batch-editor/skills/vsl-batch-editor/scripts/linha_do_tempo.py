@@ -111,10 +111,49 @@ def _assina(f):
         return "-"
 
 
+_ASS_MEM = {}
+_ASS_ARQ = os.path.join(tempfile.gettempdir(), "linha_do_tempo", "_assinaturas.json")
+
+
+def _assina_conteudo(f):
+    """Assinatura pelo CONTEÚDO (Fefo, 27/11/2026: na M1WK3B8 V7 o analise.json foi regravado igual às 11:03, a data mudou,
+    o hash do segmento mudou e o OK e o QA se perderam). Tamanho + sha1; arquivo acima de 64 MB: 8 MB do começo + 8 MB do
+    fim (mídia). Guarda por (caminho, tamanho, data) no TEMP para não reler o Drive a cada rodada."""
+    try:
+        st = os.stat(f)
+    except OSError:
+        return "-"
+    k = f"{os.path.normcase(os.path.abspath(f))}|{st.st_size}|{st.st_mtime_ns}"
+    if k in _ASS_MEM: return _ASS_MEM[k]
+    if not _ASS_MEM:
+        try: _ASS_MEM.update(json.load(open(_ASS_ARQ, encoding="utf-8")))
+        except (OSError, ValueError): pass
+        if k in _ASS_MEM: return _ASS_MEM[k]
+    h = hashlib.sha1()
+    try:
+        with open(f, "rb") as fh:
+            if st.st_size <= 64 << 20:
+                for b in iter(lambda: fh.read(1 << 20), b""): h.update(b)
+            else:
+                h.update(fh.read(8 << 20)); fh.seek(-(8 << 20), os.SEEK_END); h.update(fh.read())
+    except OSError:
+        return _assina(f)
+    v = f"{st.st_size}:c{h.hexdigest()[:16]}"
+    _ASS_MEM[k] = v
+    try:
+        os.makedirs(os.path.dirname(_ASS_ARQ), exist_ok=True)
+        tmp = f"{_ASS_ARQ}.{os.getpid()}.tmp"
+        json.dump(dict(list(_ASS_MEM.items())[-5000:]), open(tmp, "w", encoding="utf-8"))
+        os.replace(tmp, _ASS_ARQ)
+    except OSError:
+        pass
+    return v
+
+
 _CODIGO = (".py", ".pyc", ".md", ".json.bak")
 
 
-def hash_de(chave, fontes=(), formato=None, fps=30):
+def hash_de(chave, fontes=(), formato=None, fps=30, conteudo=True):
     """Hash do segmento: SÓ entradas e parâmetros que mudam imagem e som (Central, 17/11/2026: na M1WK3B8 o corpo montou
     2x porque o código do montador entrou no cache). Script (.py) passado em `fontes` é ignorado com aviso; o código não
     entra. Mudou o jeito de renderizar e a saída muda: troque à mão `formato` (ex. "corpo-v2") ou o MOTOR daqui."""
@@ -124,7 +163,8 @@ def hash_de(chave, fontes=(), formato=None, fps=30):
     if isinstance(chave, dict) and any(k in chave for k in ("codigo", "script", "fonte_py")):
         print("   aviso: a chave do segmento tem código do montador; mudança no script que não muda a saída refaz o segmento")
     fontes = [f for f in fontes if f and f not in codigo]
-    blob = [MOTOR, formato, chave, sorted({os.path.normpath(f): _assina(f) for f in fontes}.items())]
+    assina = _assina_conteudo if conteudo else _assina      # conteudo=False: o jeito de antes (tamanho:data), só para achar segmento antigo
+    blob = [MOTOR, formato, chave, sorted({os.path.normpath(f): assina(f) for f in fontes}.items())]
     if int(fps) != 30: blob.append({"fps": int(fps)})   # 60 fps da EV (18/11/2026); 30 fica fora para não refazer o cache antigo
     blob = json.dumps(blob, sort_keys=True, default=str, ensure_ascii=False)
     return hashlib.sha1(blob.encode()).hexdigest()[:10]
@@ -180,6 +220,7 @@ class Linha:
         self.cache = cache or os.path.join(tempfile.gettempdir(), "linha_do_tempo", nome)
         os.makedirs(self.cache, exist_ok=True)
         self.trava = threading.Lock()      # segmentos renderizados ao mesmo tempo (hook e hold) mexem no mesmo estado
+        self._job_novo = not os.path.exists(self.arq)   # job que nasce agora já pede a folha de casamento (27/11/2026)
         try:
             self.st = json.load(open(self.arq, encoding="utf-8"))
         except (OSError, ValueError):
@@ -227,6 +268,9 @@ class Linha:
         h = hash_de(chave, fontes, formato, fps)
         sid = f"{papel}_{h}"
         self.fresco()
+        if sid not in self.st["segmentos"]:     # segmento de antes de 27/11 (hash por data): continua o mesmo, com OK e QA
+            h0 = hash_de(chave, fontes, formato, fps, conteudo=False)
+            if f"{papel}_{h0}" in self.st["segmentos"]: h, sid = h0, f"{papel}_{h0}"
         trav = self._travado(papel, sid, ad, chave, fontes, formato, fps)
         if trav == "herda":
             herda = True
@@ -251,7 +295,8 @@ class Linha:
             print(f"   {papel}: do cache ({sid})")
         r = self.mexe(lambda st: self._registra(papel, h, sid, dst, ad, novo, fps))
         if planos is not None:
-            pl = [{k: v for k, v in _trava()._norm(x).items() if k in ("ini", "fim", "fonte", "tipo", "src_ini", "src_fim", "dur_min", "nome", "_id")}
+            pl = [{k: v for k, v in _trava()._norm(x).items() if k in ("ini", "fim", "fonte", "tipo", "src_ini", "src_fim", "dur_min", "nome", "_id",
+                                                                             "mapa", "editada", "multiplano", "kenburns", "zoom")}
                   for x in planos]
             self.mexe(lambda st: st["segmentos"][sid].update(planos=pl))
         if herda:
@@ -273,7 +318,8 @@ class Linha:
                 if s and s["papel"] == papel and s.get("aprovado") and antigo != sid:
                     fa = int(s.get("fps") or 30)
                     if fa != int(fps):
-                        if chave is not None and antigo == f"{papel}_{hash_de(chave, fontes, formato, fa)}":
+                        if chave is not None and antigo in (f"{papel}_{hash_de(chave, fontes, formato, fa)}",
+                                                            f"{papel}_{hash_de(chave, fontes, formato, fa, conteudo=False)}"):
                             print(f"   {papel}: aprovado {antigo} em {fa} fps, mesmas entradas: refazendo em {fps} fps com o OK")
                             return "herda"
                         raise SystemExit(f"   {papel}: aprovado {antigo} em {fa} fps e as entradas mudaram depois do OK; o final não "
@@ -288,6 +334,10 @@ class Linha:
 
     def _registra(self, papel, h, sid, dst, ad, novo, fps=30):
         seg = self.st["segmentos"]
+        # casamento_exigido (Fefo, 27/11/2026): job novo, ou ligado com `casamento.py ligar`, pede a folha b-roll x frase
+        if self._job_novo and "casamento_desde" not in self.st: self.st["casamento_desde"] = agora()
+        if sid not in seg and "casamento_desde" in self.st:
+            seg[sid] = {"papel": papel, "hash": h, "arquivo": dst, "aprovado": False, "ads": [], "qa_exigido": True, "casamento_exigido": True}
         # qa_exigido: segmento nascido depois da trava do QA (22/11/2026) só junta com o selo do QA; os antigos não pedem
         s = seg.setdefault(sid, {"papel": papel, "hash": h, "arquivo": dst, "aprovado": False, "ads": [], "qa_exigido": True})
         s["arquivo"] = dst; s["fps"] = int(fps)
@@ -329,7 +379,9 @@ class Linha:
         self.fresco(); out = []
         for i in self.st["ads"].get(ad, []):
             s = self.st["segmentos"].get(i, {})
-            if not qa_ok(s): out.append(f"{i} (falta QA: revisor.py pedido com {s.get('papel', '?')}/{i}.mp4)")
+            cas = _casamento(self.auto, i, s)
+            if cas: out.append(f"{i} (falta folha de casamento: {cas[0]}" + (f" e mais {len(cas) - 1}" if len(cas) > 1 else "") + ")")
+            elif not qa_ok(s): out.append(f"{i} (falta QA: revisor.py pedido com {s.get('papel', '?')}/{i}.mp4)")
             elif not s.get("aprovado"): out.append(i)
         return out
 
@@ -385,6 +437,18 @@ class Linha:
         return "\n".join(linhas) or "(linha do tempo vazia)"
 
 
+def _casamento(auto, sid, s):
+    """Problemas da folha de casamento do segmento (checagens/casamento.py); vazio se não é exigida ou está completa."""
+    if not s.get("casamento_exigido"): return []
+    try:
+        d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checagens")
+        if d not in sys.path: sys.path.insert(0, d)
+        import casamento
+        return casamento.problemas(auto, sid, s)
+    except Exception as e:
+        return [f"casamento.py falhou ({e})"]
+
+
 QA_VERDE = ("APROVADO", "APROVADO COM AJUSTES")
 
 
@@ -436,7 +500,37 @@ def sala(hook, depois, saida, seg_depois=2.0, lufs=-14):
                    check=True, timeout=TIMEOUT)
     open(saida + ".PREVIA.txt", "w", encoding="utf-8").write(
         "Sala por segmento (linha_do_tempo.py): não entregar. O final sai do `final` depois do OK de todos os segmentos.\n")
+    camadas_da_sala(hook, depois, saida, seg_depois)
     return saida
+
+
+def camadas_da_sala(hook, depois, saida, seg_depois=2.0):
+    """Camadas da legenda da sala para o item 1 do checklist (27/11/2026, M2WK3B1 V14: sem isso a prévia adivinhava a
+    legenda pelo OCR e lia a tela de busca e o timer "10:00" do b-roll como legenda fora da zona). Junta o
+    <segmento>.camadas.json do hook e o do começo do `depois` (deslocado e cortado em seg_depois) e grava
+    <auto>/camadas_<sala>.json com a digital da sala. Sem o .camadas.json do segmento (EV, job antigo): não faz nada."""
+    try:
+        cam0 = os.path.splitext(hook)[0] + ".camadas.json"
+        if not os.path.exists(cam0): return None
+        c0 = json.load(open(cam0, encoding="utf-8")); cams = list(c0.get("camadas", []))
+        if depois:
+            cam1 = os.path.splitext(depois)[0] + ".camadas.json"
+            if os.path.exists(cam1):
+                d0 = dur(hook)
+                for k in json.load(open(cam1, encoding="utf-8")).get("camadas", []):
+                    if k["t0"] >= seg_depois: continue
+                    cams.append(dict(k, t0=round(k["t0"] + d0, 2), t1=round(min(k["t1"], seg_depois) + d0, 2)))
+        d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checagens")
+        if d not in sys.path: sys.path.insert(0, d)
+        import lado_montagem as LM
+        auto = LM.pasta_auto(saida)
+        if not auto: return None
+        nome = os.path.splitext(os.path.basename(saida))[0]
+        return LM.grava(auto, f"camadas_{nome}", LM.digital(saida),
+                        {"estilo_legenda": "pilula" if c0.get("pilula") else None, "camadas": cams, "sala": True})
+    except Exception as e:
+        print(f"   aviso: camadas da sala não gravadas ({e}); o checklist estima pelo vídeo")
+        return None
 
 
 def _trava():

@@ -6,6 +6,13 @@ def emendas_reais(mp4, aprox):
     (até 2 quadros na BATCH#1977). Sem o vídeo, fica a previsão."""
     import numpy as np
     if not aprox or not os.path.exists(mp4): return list(aprox)
+    k = memo_arq("emendas", mp4, tuple(round(float(t), 4) for t in aprox), FPS)
+    if k not in _MEMO: _MEMO[k] = _emendas_reais(mp4, aprox)
+    return list(_MEMO[k])
+
+
+def _emendas_reais(mp4, aprox):
+    import numpy as np
     raw = subprocess.run([FF, "-nostdin", "-v", "error", "-i", mp4, "-vf", f"fps={FPS},scale=90:160,format=gray", "-f", "rawvideo", "-"],
                          capture_output=True).stdout
     fr = np.frombuffer(raw, np.uint8).reshape(-1, 160, 90); out = []; w = max(4, round(4 * FPS / 30))
@@ -35,7 +42,7 @@ def emendas_avatar(B, plano, p, n, HD):
     for fa in falas_hold(plano):
         for s, e in json.load(open(corte(B, fala_stem(fa, p if fa.get("marca") else None)))): t += d(s, e); hd.append(t)
     pl = pulo_hold(B, plano, p, n)
-    return (emendas_reais(f"{tmp_montar(B)}/hook{n}.mp4", hk) + [HD]
+    return (emendas_reais(hook_tmp(B, p, n), hk) + [HD]
             + [HD + x - pl for x in emendas_reais(previa(B, p), hd[:-1]) if x - pl > 1e-3])
 
 def segmentos(B, p, n):

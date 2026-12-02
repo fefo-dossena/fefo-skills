@@ -84,9 +84,22 @@ def criada_em(B):
     return getattr(st, 'st_birthtime', None) or (st.st_ctime if os.name == 'nt' else st.st_mtime)
 
 
+def _ffprobe():
+    """ffprobe do PATH ou do winget (02/12/2026, M8WK4B15: fora do PATH a trava passava sem conferir a duração)."""
+    import glob, shutil
+    f = shutil.which('ffprobe')
+    if not f:
+        la = os.environ.get('LOCALAPPDATA', '')
+        bases = [la] + glob.glob(os.path.join(la, 'Packages', 'Claude_*', 'LocalCache', 'Local'))
+        g = [x for b in bases for x in glob.glob(os.path.join(b, 'Microsoft', 'WinGet', 'Packages', 'Gyan.FFmpeg*', '**', 'bin',
+                                                              'ffprobe.exe'), recursive=True)]
+        f = g[0] if g else 'ffprobe'
+    return f
+
+
 def _dur(mp4):
     try:
-        r = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', mp4],
+        r = subprocess.run([_ffprobe(), '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', mp4],
                            capture_output=True, text=True, timeout=60)
         return float(r.stdout.strip())
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -184,7 +197,7 @@ def _bloco(raiz, b, rot, erros, avisos):
         return
     dur, real = _num(r.get('dur')), _dur(arq)
     if real is None:
-        avisos.append(f'{rot}sem ffprobe: a duração do ref não foi conferida')
+        erros.append(f'{rot}sem ffprobe: a duração do ref não foi conferida (instale o ffmpeg do winget ou ponha no PATH)')
     elif dur is None or abs(real - dur) > 0.5:
         erros.append(f'{rot}ref.dur = {r.get("dur")!r}, mas o arquivo tem {real:.2f} s: meça o ref de verdade')
     D = real or dur or 0.0

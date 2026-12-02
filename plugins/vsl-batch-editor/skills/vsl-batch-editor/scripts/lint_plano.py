@@ -490,6 +490,8 @@ def zonas_texto(F, B, plano, planos, p, n, export, marcas, achados, tmp, info):
     if imgs and not vis:
         achado(achados, 'aviso', 'rosto', 0, 0, 'visão do Mac indisponível (swiftc): legenda/header × rosto e rótulo não conferidos')
         return
+    if sys.platform == 'win32':   # o OCR do Windows não acha rosto: não deixar o "ok" calado (auditoria 02/12/2026)
+        achado(achados, 'aviso', 'rosto', 0, 0, 'rosto não conferido no PC (só OCR): legenda/header × rosto fica para o QA visual')
     vistos = set()
     vocab = vocab_legenda(B, F, plano) if export else set()
     for q, t, src, ex in pedidos:
@@ -612,6 +614,11 @@ def lint_mix(B, plano):
         if o in ('real', 'ia') and d > 2.55 and int(c.get('planos', 1) or 1) < -(-d // 2.5) and not c.get('origem_motivo'):
             ach.append({'nivel': 'aviso', 'regra': 'mix', 'ini': 0, 'fim': 0,
                         'msg': f"{c.get('id')}: ~{d:.1f} s num plano só; nada passa de 2,5 s (Fefo, 20/11): divida ou ponha \"planos\": {int(-(-d // 2.5))}"})
+        # piso de 1,5 s por plano (Fefo, 26/11/2026: evita lasca); 0.05 de folga para arredondamento
+        np_ = max(1, int(c.get('planos', 1) or 1))
+        if o in ('real', 'ia') and d > 0 and d / np_ < 1.45 and not c.get('origem_motivo'):
+            ach.append({'nivel': 'aviso', 'regra': 'mix', 'ini': 0, 'fim': 0,
+                        'msg': f"{c.get('id')}: plano de ~{d / np_:.2f} s; nenhum plano fica abaixo de 1,5 s (Fefo, 26/11): junte com o vizinho ou estique"})
     br = soma['real'] + soma['ia']
     if br > 0:
         pr = soma['real'] / br

@@ -24,6 +24,8 @@ def gpu():
     """True se a GPU serve para o Whisper (liga as DLLs CUDA antes). Toda transcricao chama isto antes do WhisperModel."""
     return bool(cuda_dlls and cuda_dlls.liga())
 
+RECEITA = 2   # receita única do checklist: 0,5 s de silêncio antes, vocabulário, tapa-buraco (auditoria 02/12/2026)
+
 PASTA = os.path.join(os.environ.get("TEMP") or os.environ.get("TMPDIR") or tempfile.gettempdir(), "fluxo_transcricao")
 
 
@@ -36,20 +38,26 @@ def chave(video):
     return h.hexdigest()[:20]
 
 
-def ler(video, idioma="en"):
+def ler(video, idioma="en", receita=None):
+    """receita: só devolve a transcrição feita com essa receita (quem compara palavras com o roteiro pede RECEITA)."""
     try:
         d = json.load(open(os.path.join(PASTA, f"{chave(video)}_{idioma}.json"), encoding="utf-8"))
+        if receita and d.get("receita") != receita:
+            return None
         return [tuple(w) for w in d["palavras"]]
     except (OSError, ValueError, KeyError):
         return None
 
 
-def gravar(video, palavras, idioma="en", origem=""):
+def gravar(video, palavras, idioma="en", origem="", receita=None):
     try:
         os.makedirs(PASTA, exist_ok=True)
-        json.dump({"video": os.path.basename(video), "origem": origem,
-                   "palavras": [[w, round(a, 3), round(b, 3), round(p, 3)] for w, a, b, p in palavras]},
-                  open(os.path.join(PASTA, f"{chave(video)}_{idioma}.json"), "w", encoding="utf-8"), ensure_ascii=False)
+        arq = os.path.join(PASTA, f"{chave(video)}_{idioma}.json")
+        with open(arq + f".{os.getpid()}.tmp", "w", encoding="utf-8") as f:   # outro processo nunca lê pela metade
+            json.dump({"video": os.path.basename(video), "origem": origem, "receita": receita,
+                       "palavras": [[w, round(a, 3), round(b, 3), round(p, 3)] for w, a, b, p in palavras]},
+                      f, ensure_ascii=False)
+        os.replace(arq + f".{os.getpid()}.tmp", arq)
     except OSError:
         pass
 
